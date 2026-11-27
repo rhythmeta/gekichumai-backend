@@ -1,4 +1,4 @@
-import { Database, nowISO } from "../db/database.js";
+import { Database, nowISO, type SqlValue } from "../db/database.js";
 import { randomToken } from "../lib/crypto.js";
 import { AppError } from "../lib/errors.js";
 import {
@@ -47,9 +47,29 @@ export type OAuthApp = {
 	updatedAt: string;
 };
 
+export type OAuthAppReviewEntry = {
+	decision: "approved" | "rejected";
+	note: string | null;
+	reviewerHandle: string | null;
+	createdAt: string;
+};
+
 export type OAuthAdminReviewApp = Omit<OAuthApp, "clientSecret"> & {
 	developer: { id: string; handle: string; email: string };
 	reviewedByHandle: string | null;
+	/** Latest 10 review records for this application, newest first. */
+	reviews: OAuthAppReviewEntry[];
+};
+
+export type OAuthReviewHistoryQuery = {
+	status: "all" | "approved" | "rejected";
+	limit: number;
+	offset: number;
+};
+
+export type OAuthReviewHistory = {
+	apps: OAuthAdminReviewApp[];
+	total: number;
 };
 
 export type OAuthPublicApp = {
@@ -125,7 +145,10 @@ const serializeApp = (row: OAuthAppRow): OAuthApp => ({
 	updatedAt: row.updatedAt,
 });
 
-const serializeAdminApp = (row: AdminAppRow): OAuthAdminReviewApp => ({
+const serializeAdminApp = (
+	row: AdminAppRow,
+	reviews: OAuthAppReviewEntry[],
+): OAuthAdminReviewApp => ({
 	// Deliberately omits clientSecret: only the owning developer sees it.
 	id: row.id,
 	clientId: row.clientId,
@@ -155,6 +178,7 @@ const serializeAdminApp = (row: AdminAppRow): OAuthAdminReviewApp => ({
 					row.reviewerUsernameDiscriminator,
 				)
 			: null,
+	reviews,
 });
 
 type AppWithDeveloperRow = OAuthAppRow & {
@@ -311,20 +335,47 @@ export class OAuthAppService {
 		return { deleted: true };
 	}
 
+	private static readonly MAX_REVIEWS_PER_APP = 10;
+
 	async listPending(): Promise<{ apps: OAuthAdminReviewApp[] }> {
 		const rows = await this.db.all<AdminAppRow>(
 			`${ADMIN_APP_SELECT} WHERE app.status='pending' ORDER BY app.createdAt ASC, app.id ASC`,
 		);
-		return { apps: rows.map(serializeAdminApp) };
+		return { apps: await this.withReviews(rows) };
 	}
 
-	async listHistory(): Promise<{ apps: OAuthAdminReviewApp[] }> {
-		const rows = await this.db.all<AdminAppRow>(
-			`${ADMIN_APP_SELECT} WHERE app.status IN ('approved','rejected') AND app.reviewedAt IS NOT NULL ORDER BY app.reviewedAt DESC, app.id DESC LIMIT 20`,
+	async listHistory(
+		query: OAuthReviewHistoryQuery = {
+			status: "all",
+			limit: 20,
+			offset: 0,
+		},
+	): Promise<OAuthReviewHistory> {
+		const conditions = ["app.reviewedAt IS NOT NULL"];
+		const values: SqlValue[] = [];
+		if (query.status !== "all") {
+			conditions.push("app.status=?");
+			values.push(query.status);
+		}
+		const where = conditions.join(" AND ");
+		const total = await this.db.get<{ n: number }>(
+			`SELECT COUNT(*) AS n FROM oauth_apps app WHERE ${where}`,
+			...values,
 		);
-		return { apps: rows.map(serializeAdminApp) };
+		const rows = await this.db.all<AdminAppRow>(
+			`${ADMIN_APP_SELECT} WHERE ${where} ORDER BY app.reviewedAt DESC, app.id DESC LIMIT ? OFFSET ?`,
+			...values,
+			query.limit,
+			query.offset,
+		);
+		return { apps: await this.withReviews(rows), total: total?.n ?? 0 };
 	}
 
+	/**
+	 * Records an administrator decision. Any current status may be re-reviewed;
+	 * the app row keeps the latest outcome and every decision is appended to
+	 * `oauth_app_reviews` as an audit trail.
+	 */
 	async review(
 		adminId: string,
 		appId: string,
@@ -336,7 +387,7 @@ export class OAuthAppService {
 		const reviewNote = note?.trim() ? note.trim() : null;
 		const now = nowISO();
 		const result = await this.db.run(
-			"UPDATE oauth_apps SET status=?,reviewNote=?,reviewedBy=?,reviewedAt=?,updatedAt=? WHERE id=? AND status='pending'",
+			"UPDATE oauth_apps SET status=?,reviewNote=?,reviewedBy=?,reviewedAt=?,updatedAt=? WHERE id=?",
 			status,
 			reviewNote,
 			adminId,
@@ -345,18 +396,78 @@ export class OAuthAppService {
 			appId,
 		);
 		if (!result.meta.changes)
-			throw new AppError(
-				400,
-				"invalid_review_state",
-				"Only applications awaiting review can be reviewed.",
-			);
+			throw new AppError(404, "app_not_found", "Application not found.");
+		await this.db.run(
+			`INSERT INTO oauth_app_reviews(id,appId,reviewerId,decision,note,createdAt)
+			VALUES(?,?,?,?,?,?)`,
+			crypto.randomUUID(),
+			appId,
+			adminId,
+			status,
+			reviewNote,
+			now,
+		);
 		const row = await this.db.get<AdminAppRow>(
 			`${ADMIN_APP_SELECT} WHERE app.id=?`,
 			appId,
 		);
 		if (!row)
 			throw new AppError(404, "app_not_found", "Application not found.");
-		return serializeAdminApp(row);
+		const reviews = await this.loadReviews([appId]);
+		return serializeAdminApp(row, reviews.get(appId) ?? []);
+	}
+
+	private async withReviews(
+		rows: readonly AdminAppRow[],
+	): Promise<OAuthAdminReviewApp[]> {
+		const reviews = await this.loadReviews(rows.map((row) => row.id));
+		return rows.map((row) =>
+			serializeAdminApp(row, reviews.get(row.id) ?? []),
+		);
+	}
+
+	/** Loads the newest reviews for the given apps, capped per application. */
+	private async loadReviews(
+		appIds: readonly string[],
+	): Promise<Map<string, OAuthAppReviewEntry[]>> {
+		const result = new Map<string, OAuthAppReviewEntry[]>();
+		if (appIds.length === 0) return result;
+		const placeholders = appIds.map(() => "?").join(",");
+		const rows = await this.db.all<{
+			appId: string;
+			decision: "approved" | "rejected";
+			note: string | null;
+			createdAt: string;
+			reviewerUsername: string | null;
+			reviewerUsernameDiscriminator: string | null;
+		}>(
+			`SELECT r.appId AS appId,r.decision AS decision,r.note AS note,r.createdAt AS createdAt,
+			u.username AS reviewerUsername,u.usernameDiscriminator AS reviewerUsernameDiscriminator
+			FROM oauth_app_reviews r
+			LEFT JOIN users u ON u.id = r.reviewerId
+			WHERE r.appId IN (${placeholders})
+			ORDER BY r.createdAt DESC, r.rowid DESC`,
+			...appIds,
+		);
+		for (const row of rows) {
+			const entries = result.get(row.appId) ?? [];
+			if (entries.length >= OAuthAppService.MAX_REVIEWS_PER_APP) continue;
+			entries.push({
+				decision: row.decision,
+				note: row.note,
+				reviewerHandle:
+					row.reviewerUsername &&
+					row.reviewerUsernameDiscriminator
+						? buildHandle(
+								row.reviewerUsername,
+								row.reviewerUsernameDiscriminator,
+							)
+						: null,
+				createdAt: row.createdAt,
+			});
+			result.set(row.appId, entries);
+		}
+		return result;
 	}
 
 	async findByClientId(clientId: string): Promise<OAuthAppRow | null> {

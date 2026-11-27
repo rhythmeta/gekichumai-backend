@@ -80,6 +80,12 @@ const authorizationIdParamSchema = z.object({
 	authorizationId: z.uuid(),
 });
 
+export const reviewHistoryQuerySchema = z.object({
+	status: z.enum(["all", "approved", "rejected"]).default("all"),
+	limit: z.coerce.number().int().min(1).max(100).default(20),
+	offset: z.coerce.number().int().min(0).default(0),
+});
+
 export const reviewSchema = z.object({
 	decision: z.enum(["approve", "reject"]),
 	note: z.string().max(1000).optional(),
@@ -176,7 +182,14 @@ oauthAccountV1Route.get(
 oauthAccountV1Route.get(
 	"/oauth/reviews/history",
 	adminRequired,
-	async (c) => ok(c, await c.var.resolve(OAuthAppService).listHistory()),
+	standardValidator("query", reviewHistoryQuerySchema, validationHook),
+	async (c) =>
+		ok(
+			c,
+			await c.var
+				.resolve(OAuthAppService)
+				.listHistory(c.req.valid("query")),
+		),
 );
 
 oauthAccountV1Route.post(

@@ -1,6 +1,8 @@
 import "reflect-metadata";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { readFile } from "node:fs/promises";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
+import { jwtVerify } from "jose";
 import { Database } from "../src/db/database.js";
 import { createApp } from "../src/app.js";
 import { parseEnv, type Env } from "../src/env.js";
@@ -742,6 +744,7 @@ afterAll(async () => {
 
 beforeEach(async () => {
 	await clearTables(db, [
+		"oauth_app_reviews",
 		"oauth_device_codes",
 		"oauth_refresh_tokens",
 		"oauth_authorization_codes",
@@ -918,9 +921,12 @@ describe("OAuth application registry", () => {
 			`${admin.username}#${admin.discriminator}`,
 		);
 
-		const twice = await approveApp(admin, first.id);
-		expect(twice.status).toBe(400);
-		expect((await errorBody(twice)).code).toBe("invalid_review_state");
+		const twice = await approveApp(admin, first.id, "Second look");
+		expect(twice.status).toBe(200);
+		const twiceApp = (await json<{ app: OAuthAdminReviewApp }>(twice)).app;
+		expect(twiceApp.status).toBe("approved");
+		expect(twiceApp.reviewNote).toBe("Second look");
+		expect(twiceApp.reviews).toHaveLength(2);
 
 		const rejected = await rejectApp(
 			admin,
@@ -3591,5 +3597,500 @@ describe("OAuth backup convenience API", () => {
 				"backup_not_found",
 			);
 		}
+	});
+});
+
+describe("OAuth admin re-review", () => {
+	it("allows re-reviewing any status and appends an audit trail", async () => {
+		const developer = await createUser();
+		const admin = await createUser({ isAdmin: true });
+		const record = await createAppRecord(developer);
+		const adminHandle = `${admin.username}#${admin.discriminator}`;
+
+		const first = await approveApp(admin, record.id, "First approval");
+		expect(first.status).toBe(200);
+		const firstApp = (await json<{ app: OAuthAdminReviewApp }>(first)).app;
+		expect(firstApp.status).toBe("approved");
+		expect(firstApp.reviewNote).toBe("First approval");
+		expect(firstApp.reviews).toHaveLength(1);
+		expect(firstApp.reviews[0]).toMatchObject({
+			decision: "approved",
+			note: "First approval",
+			reviewerHandle: adminHandle,
+		});
+		expect(typeof firstApp.reviews[0]!.createdAt).toBe("string");
+
+		const second = await rejectApp(
+			admin,
+			record.id,
+			"Policy violation",
+		);
+		expect(second.status).toBe(200);
+		const secondApp = (await json<{ app: OAuthAdminReviewApp }>(
+			second,
+		)).app;
+		expect(secondApp.status).toBe("rejected");
+		expect(secondApp.reviewNote).toBe("Policy violation");
+		expect(secondApp.reviews).toHaveLength(2);
+		expect(secondApp.reviews.map((entry) => entry.decision)).toEqual([
+			"rejected",
+			"approved",
+		]);
+		expect(secondApp.reviews[0]!.note).toBe("Policy violation");
+		expect(secondApp.reviewedAt! >= firstApp.reviewedAt!).toBe(true);
+
+		const stored = await db.all<{ decision: string; note: string | null }>(
+			"SELECT decision,note FROM oauth_app_reviews WHERE appId=? ORDER BY rowid ASC",
+			record.id,
+		);
+		expect(stored).toEqual([
+			{ decision: "approved", note: "First approval" },
+			{ decision: "rejected", note: "Policy violation" },
+		]);
+
+		const third = await approveApp(admin, record.id);
+		const thirdApp = (await json<{ app: OAuthAdminReviewApp }>(third)).app;
+		expect(thirdApp.status).toBe("approved");
+		expect(thirdApp.reviewNote).toBeNull();
+		expect(thirdApp.reviews).toHaveLength(3);
+		expect(thirdApp.reviews[0]).toMatchObject({
+			decision: "approved",
+			note: null,
+			reviewerHandle: adminHandle,
+		});
+		expect(
+			await db.get<{ n: number }>(
+				"SELECT COUNT(*) AS n FROM oauth_app_reviews WHERE appId=?",
+				record.id,
+			),
+		).toEqual({ n: 3 });
+
+		// The response embeds at most the latest 10 review records per app.
+		for (let index = 0; index < 9; index += 1)
+			expect(
+				(await approveApp(admin, record.id, `extra ${index}`)).status,
+			).toBe(200);
+		const capped = await json<{
+			apps: OAuthAdminReviewApp[];
+			total: number;
+		}>(
+			await api(
+				"GET",
+				"/auth/v1/oauth/reviews/history?status=approved",
+				{ token: admin.token },
+			),
+		);
+		expect(
+			capped.apps.find((entry) => entry.id === record.id)?.reviews,
+		).toHaveLength(10);
+
+		const ownList = await api("GET", "/auth/v1/oauth/apps", {
+			token: developer.token,
+		});
+		const ownApps = (await json<{ apps: OAuthApp[] }>(ownList)).apps;
+		expect(ownApps[0]).not.toHaveProperty("reviews");
+
+		const missing = await approveApp(admin, crypto.randomUUID());
+		expect(missing.status).toBe(404);
+		expect((await errorBody(missing)).code).toBe("app_not_found");
+
+		const forbidden = await approveApp(developer, record.id);
+		expect(forbidden.status).toBe(403);
+	});
+
+	it("applies re-review decisions to existing tokens immediately", async () => {
+		const developer = await createUser();
+		const admin = await createUser({ isAdmin: true });
+		const user = await createUser();
+		const record = await createApprovedApp(developer, admin);
+		const tokens = await obtainTokens(user, record, {
+			scopes: ["openid"],
+		});
+		expect(
+			(
+				await api("GET", "/oauth/v1/userinfo", {
+					token: tokens.access_token,
+				})
+			).status,
+		).toBe(200);
+
+		expect(
+			(await rejectApp(admin, record.id, "Administrative hold")).status,
+		).toBe(200);
+
+		const blocked = await api("GET", "/oauth/v1/userinfo", {
+			token: tokens.access_token,
+		});
+		expect(blocked.status).toBe(401);
+		expect((await errorBody(blocked)).error).toBe("invalid_token");
+		const refreshBlocked = await refreshTokens(
+			record,
+			tokens.refresh_token,
+		);
+		expect(refreshBlocked.status).toBe(400);
+		expect((await errorBody(refreshBlocked)).error).toBe("invalid_grant");
+		const pkce = await createPkce();
+		const authorizeBlocked = await api(
+			"GET",
+			`/oauth/v1/authorize?${new URLSearchParams({
+				client_id: record.clientId,
+				redirect_uri: record.redirectUris[0]!,
+				response_type: "code",
+				scope: "openid",
+				code_challenge: pkce.challenge,
+				code_challenge_method: "S256",
+			}).toString()}`,
+		);
+		expect(authorizeBlocked.status).toBe(400);
+		expect((await errorBody(authorizeBlocked)).code).toBe(
+			"app_not_available",
+		);
+
+		expect((await approveApp(admin, record.id)).status).toBe(200);
+		expect(
+			(
+				await api("GET", "/oauth/v1/userinfo", {
+					token: tokens.access_token,
+				})
+			).status,
+		).toBe(200);
+		const refreshed = await refreshTokens(record, tokens.refresh_token);
+		expect(refreshed.status).toBe(200);
+		expect((await json<OAuthTokenResponse>(refreshed)).access_token).toBeTruthy();
+	});
+
+	it("filters and paginates the review history", async () => {
+		const developer = await createUser();
+		const admin = await createUser({ isAdmin: true });
+		const first = await createAppRecord(developer, { name: "First app" });
+		const second = await createAppRecord(developer, {
+			name: "Second app",
+		});
+		const third = await createAppRecord(developer, { name: "Third app" });
+		const pending = await createAppRecord(developer, {
+			name: "Unreviewed app",
+		});
+		await approveApp(admin, first.id, "first");
+		await rejectApp(admin, second.id, "second");
+		await approveApp(admin, third.id, "third");
+		const base = Date.parse("2026-11-01T00:00:00.000Z");
+		await db.run(
+			"UPDATE oauth_apps SET reviewedAt=? WHERE id=?",
+			new Date(base + 1000).toISOString(),
+			first.id,
+		);
+		await db.run(
+			"UPDATE oauth_apps SET reviewedAt=? WHERE id=?",
+			new Date(base + 2000).toISOString(),
+			second.id,
+		);
+		await db.run(
+			"UPDATE oauth_apps SET reviewedAt=? WHERE id=?",
+			new Date(base + 3000).toISOString(),
+			third.id,
+		);
+
+		const all = await api(
+			"GET",
+			"/auth/v1/oauth/reviews/history",
+			{ token: admin.token },
+		);
+		expect(all.status).toBe(200);
+		const allBody = await json<{
+			apps: OAuthAdminReviewApp[];
+			total: number;
+		}>(all);
+		expect(allBody.total).toBe(3);
+		expect(allBody.apps.map((entry) => entry.id)).toEqual([
+			third.id,
+			second.id,
+			first.id,
+		]);
+		expect(allBody.apps.some((entry) => entry.id === pending.id)).toBe(
+			false,
+		);
+		expect(allBody.apps[0]!.reviews).toHaveLength(1);
+
+		const approved = await json<{
+			apps: OAuthAdminReviewApp[];
+			total: number;
+		}>(
+			await api(
+				"GET",
+				"/auth/v1/oauth/reviews/history?status=approved",
+				{ token: admin.token },
+			),
+		);
+		expect(approved.total).toBe(2);
+		expect(approved.apps.map((entry) => entry.id)).toEqual([
+			third.id,
+			first.id,
+		]);
+
+		const rejected = await json<{
+			apps: OAuthAdminReviewApp[];
+			total: number;
+		}>(
+			await api(
+				"GET",
+				"/auth/v1/oauth/reviews/history?status=rejected",
+				{ token: admin.token },
+			),
+		);
+		expect(rejected.total).toBe(1);
+		expect(rejected.apps.map((entry) => entry.id)).toEqual([second.id]);
+
+		const paged = await json<{
+			apps: OAuthAdminReviewApp[];
+			total: number;
+		}>(
+			await api(
+				"GET",
+				"/auth/v1/oauth/reviews/history?limit=1&offset=1",
+				{ token: admin.token },
+			),
+		);
+		expect(paged.total).toBe(3);
+		expect(paged.apps.map((entry) => entry.id)).toEqual([second.id]);
+
+		const lastPage = await json<{ apps: OAuthAdminReviewApp[] }>(
+			await api(
+				"GET",
+				"/auth/v1/oauth/reviews/history?limit=1&offset=2",
+				{ token: admin.token },
+			),
+		);
+		expect(lastPage.apps.map((entry) => entry.id)).toEqual([first.id]);
+
+		for (const query of [
+			"status=bogus",
+			"limit=0",
+			"limit=101",
+			"offset=-1",
+		]) {
+			const invalid = await api(
+				"GET",
+				`/auth/v1/oauth/reviews/history?${query}`,
+				{ token: admin.token },
+			);
+			expect(invalid.status, query).toBe(400);
+		}
+
+		const forbidden = await api(
+			"GET",
+			"/auth/v1/oauth/reviews/history",
+			{ token: developer.token },
+		);
+		expect(forbidden.status).toBe(403);
+	});
+
+	it("backfills existing review history from oauth_apps", async () => {
+		const developer = await createUser();
+		const admin = await createUser({ isAdmin: true });
+		const reviewedId = await insertSeededApp(developer.id, 90);
+		const dirtyId = await insertSeededApp(developer.id, 91);
+		const reviewedAt = "2026-10-01T00:00:00.000Z";
+		await db.run(
+			"UPDATE oauth_apps SET status='approved',reviewedBy=?,reviewedAt=?,reviewNote='legacy note' WHERE id=?",
+			admin.id,
+			reviewedAt,
+			reviewedId,
+		);
+		await db.run(
+			"UPDATE oauth_apps SET status='pending',reviewedBy=?,reviewedAt=?,reviewNote='dirty' WHERE id=?",
+			admin.id,
+			reviewedAt,
+			dirtyId,
+		);
+
+		// Execute the real backfill statement from the migration file so the
+		// CHECK constraint stays satisfied on historical dirty rows too.
+		const migration = await readFile(
+			new URL(
+				"../migrations/0004_oauth_app_reviews.sql",
+				import.meta.url,
+			),
+			"utf8",
+		);
+		const backfills = migration
+			.split(";")
+			.map((statement) => statement.trim())
+			.filter((statement) => statement.startsWith("INSERT"));
+		expect(backfills).toHaveLength(1);
+		await db.run(backfills[0]!);
+		expect(
+			await db.get<{ n: number }>(
+				"SELECT COUNT(*) AS n FROM oauth_app_reviews WHERE appId=?",
+				reviewedId,
+			),
+		).toEqual({ n: 1 });
+		expect(
+			await db.get<{ n: number }>(
+				"SELECT COUNT(*) AS n FROM oauth_app_reviews WHERE appId=?",
+				dirtyId,
+			),
+		).toEqual({ n: 0 });
+
+		const history = await json<{
+			apps: OAuthAdminReviewApp[];
+			total: number;
+		}>(
+			await api(
+				"GET",
+				"/auth/v1/oauth/reviews/history?status=approved",
+				{ token: admin.token },
+			),
+		);
+		const backfilled = history.apps.find(
+			(entry) => entry.id === reviewedId,
+		);
+		expect(backfilled?.reviews[0]).toMatchObject({
+			decision: "approved",
+			note: "legacy note",
+		});
+		expect(history.apps.some((entry) => entry.id === dirtyId)).toBe(false);
+	});
+});
+
+describe("OIDC id_token signing", () => {
+	const encoder = new TextEncoder();
+
+	const verifyWith = (token: string, secret: string, audience: string) =>
+		jwtVerify(token, encoder.encode(secret), {
+			issuer: env.OAUTH_ISSUER,
+			audience,
+		});
+
+	it("signs id_tokens with the client secret on every grant path", async () => {
+		const developer = await createUser();
+		const admin = await createUser({ isAdmin: true });
+		const user = await createUser();
+		const record = await createApprovedApp(developer, admin, {
+			name: "OIDC Client",
+		});
+		const other = await createApprovedApp(developer, admin, {
+			name: "Other Client",
+		});
+
+		// 1) authorization_code
+		const tokens = await obtainTokens(user, record, {
+			scopes: ["openid", "profile"],
+		});
+		expect(tokens.id_token).toBeTruthy();
+		const verified = await verifyWith(
+			tokens.id_token!,
+			record.clientSecret,
+			record.clientId,
+		);
+		expect(verified.payload).toMatchObject({
+			sub: user.id,
+			aud: record.clientId,
+			iss: env.OAUTH_ISSUER,
+			handle: `${user.username}#${user.discriminator}`,
+			username: user.username,
+			username_discriminator: user.discriminator,
+			email: user.email,
+			email_verified: true,
+		});
+		expect(verified.payload.iat).toBeTypeOf("number");
+		expect(verified.payload.exp).toBeTypeOf("number");
+
+		// The server-side signing key and another app's secret cannot verify it.
+		await expect(
+			verifyWith(
+				tokens.id_token!,
+				env.JWT_ACCESS_SECRET,
+				record.clientId,
+			),
+		).rejects.toThrow();
+		await expect(
+			verifyWith(
+				tokens.id_token!,
+				other.clientSecret,
+				record.clientId,
+			),
+		).rejects.toThrow();
+		await expect(
+			verifyWith(
+				tokens.id_token!,
+				record.clientSecret,
+				other.clientId,
+			),
+		).rejects.toThrow();
+
+		// 2) refresh_token
+		const refreshed = await refreshTokens(record, tokens.refresh_token);
+		expect(refreshed.status).toBe(200);
+		const refreshedBody = await json<OAuthTokenResponse>(refreshed);
+		expect(refreshedBody.id_token).toBeTruthy();
+		const refreshedVerified = await verifyWith(
+			refreshedBody.id_token!,
+			record.clientSecret,
+			record.clientId,
+		);
+		expect(refreshedVerified.payload.sub).toBe(user.id);
+		await expect(
+			verifyWith(
+				refreshedBody.id_token!,
+				env.JWT_ACCESS_SECRET,
+				record.clientId,
+			),
+		).rejects.toThrow();
+
+		// 3) device_code
+		const started = await startDeviceOk(record, "openid");
+		expect(
+			(
+				await authorizeDevice(user, {
+					userCode: started.user_code,
+					decision: "approve",
+				})
+			).status,
+		).toBe(200);
+		const deviceTokens = await json<OAuthTokenResponse>(
+			await pollDevice(record, started.device_code),
+		);
+		expect(deviceTokens.id_token).toBeTruthy();
+		const deviceVerified = await verifyWith(
+			deviceTokens.id_token!,
+			record.clientSecret,
+			record.clientId,
+		);
+		expect(deviceVerified.payload).toMatchObject({
+			sub: user.id,
+			aud: record.clientId,
+		});
+		await expect(
+			verifyWith(
+				deviceTokens.id_token!,
+				env.JWT_ACCESS_SECRET,
+				record.clientId,
+			),
+		).rejects.toThrow();
+
+		// Without the openid scope no id_token is issued.
+		const profileOnly = await obtainTokens(user, record, {
+			scopes: ["profile"],
+		});
+		expect(profileOnly.id_token).toBeUndefined();
+	});
+
+	it("keeps profile claims out of id_tokens without the profile scope", async () => {
+		const developer = await createUser();
+		const admin = await createUser({ isAdmin: true });
+		const user = await createUser();
+		const record = await createApprovedApp(developer, admin);
+		const tokens = await obtainTokens(user, record, {
+			scopes: ["openid"],
+		});
+		expect(tokens.id_token).toBeTruthy();
+		const verified = await verifyWith(
+			tokens.id_token!,
+			record.clientSecret,
+			record.clientId,
+		);
+		expect(verified.payload.sub).toBe(user.id);
+		expect(verified.payload).not.toHaveProperty("email");
+		expect(verified.payload).not.toHaveProperty("handle");
 	});
 });

@@ -342,6 +342,11 @@ describe("OpenAPI document coverage", () => {
   it("documents query parameters derived from the Zod schemas", () => {
     const cases: Array<[string, string, string[]]> = [
       ["get", "/auth/v1/admin/users", ["limit", "offset"]],
+      [
+        "get",
+        "/auth/v1/oauth/reviews/history",
+        ["status", "limit", "offset"],
+      ],
       ["get", "/maimaid/v1/admin/candidates", ["status", "search", "sort", "limit", "offset"]],
       ["get", "/maimaid/v1/community/candidates:votingBoard", ["limit", "offset"]],
       ["get", "/maimaid/v1/community/aliases:sync", ["since", "limit"]],
@@ -529,6 +534,12 @@ describe("OpenAPI document coverage", () => {
     expect(fields("get", "/maimaid/v1/admin/dashboard")).toEqual(
       expect.arrayContaining(["totalCount", "votingCount", "approvedCount"]),
     );
+    expect(fields("get", "/auth/v1/oauth/reviews/history")).toEqual(
+      expect.arrayContaining(["apps", "total"]),
+    );
+    expect(fields("post", "/auth/v1/oauth/reviews/{appId}")).toContain(
+      "app",
+    );
     expect(fields("get", "/oauth/v1/userinfo")).toContain("sub");
 
     const apps = successSchema(getOperation("post", "/auth/v1/oauth/apps"));
@@ -570,5 +581,53 @@ describe("OpenAPI delivery routes", () => {
     const html = await docsResponse.text();
     expect(html).toContain("/openapi.json");
     expect(html).toContain("cdn.jsdelivr.net/npm/@scalar/api-reference");
+  });
+});
+
+describe("OpenAPI re-review fields", () => {
+  it("documents the AdminReviewApp review trail", () => {
+    const operation = getOperation("get", "/auth/v1/oauth/reviews/pending");
+    const schema = successSchema(operation);
+    const collectProperties = (
+      input: Schema | undefined,
+      result: Record<string, Schema> = {},
+    ): Record<string, Schema> => {
+      if (!input) return result;
+      if (input.$ref) {
+        const name = schemaRefName(input);
+        const component = name
+          ? (document.components.schemas[name] as Schema | undefined)
+          : undefined;
+        if (component) collectProperties(component, result);
+        return result;
+      }
+      if (input.properties)
+        Object.assign(result, input.properties as Record<string, Schema>);
+      for (const keyword of ["allOf", "oneOf", "anyOf"] as const) {
+        const branches = input[keyword];
+        if (Array.isArray(branches))
+          for (const branch of branches)
+            collectProperties(branch as Schema, result);
+      }
+      return result;
+    };
+    const apps = (schema?.properties as Schema)?.apps as Schema;
+    const item = apps?.items as Schema;
+    const properties = collectProperties(item);
+    expect(Object.keys(properties)).toEqual(
+      expect.arrayContaining(["reviews", "reviewedByHandle", "developer"]),
+    );
+    const reviews = properties.reviews as Schema;
+    const entryProperties = collectProperties(
+      reviews?.items as Schema | undefined,
+    );
+    expect(Object.keys(entryProperties)).toEqual(
+      expect.arrayContaining([
+        "decision",
+        "note",
+        "reviewerHandle",
+        "createdAt",
+      ]),
+    );
   });
 });

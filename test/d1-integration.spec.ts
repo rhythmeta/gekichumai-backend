@@ -44,6 +44,7 @@ afterAll(async () => {
 });
 beforeEach(async () => {
   for (const table of [
+    "oauth_app_reviews",
     "oauth_refresh_tokens",
     "oauth_authorization_codes",
     "oauth_authorizations",
