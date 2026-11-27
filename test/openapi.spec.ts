@@ -218,7 +218,7 @@ describe("OpenAPI document coverage", () => {
     expect([...documentedOperations()].sort()).toEqual(
       [...runtimeOperations()].sort(),
     );
-    expect(runtimeOperations().size).toBe(105);
+    expect(runtimeOperations().size).toBe(109);
     expect(document.openapi).toBe("3.1.0");
   });
 

@@ -1,7 +1,18 @@
+import { Buffer } from "node:buffer";
 import { z } from "zod";
 import { Database, nowISO, type Game } from "../db/database.js";
 import { StorageService } from "./storage.service.js";
-import { AppError } from "../lib/errors.js";
+import { AppError, isBackupCodecError } from "../lib/errors.js";
+import {
+  AVATAR_BYTES,
+  decodeSnapshot,
+  gunzipBytes,
+  readHiddenBytes,
+  type BackupSnapshotJson,
+} from "../lib/backup-codec.js";
+
+/** Account endpoints decode the latest snapshot in memory with this cap. */
+export const MAX_ACCOUNT_BACKUP_BYTES = 16 * 1024 * 1024;
 export const createBackupSchema = z.object({
   formatVersion: z.literal(1),
   size: z
@@ -19,6 +30,46 @@ export const createBackupSchema = z.object({
   clientVersion: z.string().min(1).max(64),
   profileCount: z.number().int().min(0).max(10000),
 });
+export type BackupMetadata = {
+  id: string;
+  game: Game;
+  formatVersion: number;
+  size: number;
+  uncompressedSize: number;
+  sha256: string;
+  deviceName: string;
+  clientVersion: string;
+  profileCount: number;
+  createdAt: string;
+  committedAt: string | null;
+  downloadUrl: string;
+};
+
+/** Owner-visible profile summary decoded from the latest ready backup. */
+export type BackupProfileSummary = {
+  id: string;
+  name: string;
+  server: string;
+  active: boolean;
+  createdAt: number;
+  playerRating: number;
+  plate: string;
+  title: string;
+  /** True when the snapshot stores raw avatar bytes for this profile. */
+  hasAvatar: boolean;
+};
+
+export type LatestBackupProfiles = {
+  backup: BackupMetadata;
+  profiles: BackupProfileSummary[];
+};
+
+export type BackupProfileAvatar = {
+  profileId: string;
+  contentType: string;
+  avatarDataUrl: string;
+};
+
 type Backup = {
   id: string;
   userId: string;
@@ -104,7 +155,7 @@ export class BackupService {
     if (!row) throw new AppError(404, "backup_not_found", "Backup not found.");
     return row;
   }
-  private serialize(row: Backup) {
+  private serialize(row: Backup): BackupMetadata {
     return {
       id: row.id,
       game: row.game,
@@ -120,6 +171,92 @@ export class BackupService {
       downloadUrl: this.storage.publicUrl(row.objectKey),
     };
   }
+  private async latestReady(userId: string, game: Game): Promise<Backup> {
+    const row = await this.db.get<Backup>(
+      "SELECT * FROM backups WHERE userId=? AND game=? AND state='ready' ORDER BY committedAt DESC,id DESC LIMIT 1",
+      userId,
+      game,
+    );
+    if (!row)
+      throw new AppError(404, "backup_not_found", "Backup not found.");
+    return row;
+  }
+
+  /** Decodes the latest ready snapshot for the owner's own account UI. */
+  private async loadLatestSnapshot(
+    userId: string,
+    game: Game,
+  ): Promise<{ row: Backup; snapshot: BackupSnapshotJson }> {
+    const row = await this.latestReady(userId, game);
+    const bytes = await this.storage.getBytes(row.objectKey);
+    if (!bytes)
+      throw new AppError(404, "backup_not_found", "Backup not found.");
+    try {
+      const raw = await gunzipBytes(bytes, MAX_ACCOUNT_BACKUP_BYTES);
+      return { row, snapshot: decodeSnapshot(raw) };
+    } catch (error) {
+      if (isBackupCodecError(error)) {
+        if (error.code === "backup_too_large")
+          throw new AppError(
+            413,
+            "backup_too_large",
+            "Backup is too large to process.",
+          );
+        throw new AppError(
+          400,
+          "invalid_backup",
+          "Backup could not be decoded.",
+        );
+      }
+      throw error;
+    }
+  }
+
+  async latestProfiles(
+    userId: string,
+    game: Game,
+  ): Promise<LatestBackupProfiles> {
+    const { row, snapshot } = await this.loadLatestSnapshot(userId, game);
+    return {
+      backup: this.serialize(row),
+      profiles: snapshot.profiles.map((profile) => ({
+        id: profile.id,
+        name: profile.name,
+        server: profile.server,
+        active: profile.active,
+        createdAt: profile.createdAt,
+        playerRating: profile.playerRating,
+        plate: profile.plate,
+        title: profile.title,
+        hasAvatar: Boolean(readHiddenBytes(profile, AVATAR_BYTES)?.length),
+      })),
+    };
+  }
+
+  async latestProfileAvatar(
+    userId: string,
+    game: Game,
+    profileId: string,
+  ): Promise<BackupProfileAvatar> {
+    const { snapshot } = await this.loadLatestSnapshot(userId, game);
+    const profile = snapshot.profiles.find((item) => item.id === profileId);
+    if (!profile)
+      throw new AppError(404, "profile_not_found", "Profile not found.");
+    const avatar = readHiddenBytes(profile, AVATAR_BYTES);
+    if (!avatar || avatar.length === 0)
+      throw new AppError(
+        404,
+        "avatar_not_found",
+        "This profile has no stored avatar.",
+      );
+    const contentType = sniffImageContentType(avatar);
+    return {
+      profileId,
+      contentType,
+      avatarDataUrl: `data:${contentType};base64,${Buffer.from(avatar).toString("base64")}`,
+    };
+  }
+
   async list(userId: string, game: Game) {
     const rows = await this.db.all<Backup>(
       "SELECT * FROM backups WHERE userId=? AND game=? AND state='ready' ORDER BY committedAt DESC,id DESC LIMIT 3",
@@ -219,3 +356,32 @@ export class BackupService {
     }
   }
 }
+
+/** Best-effort sniffing so the account UI gets a usable data URL. */
+const sniffImageContentType = (bytes: Uint8Array): string => {
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47
+  )
+    return "image/png";
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8)
+    return "image/jpeg";
+  if (
+    bytes.length >= 6 &&
+    Buffer.from(bytes.subarray(0, 3)).toString("ascii") === "GIF"
+  )
+    return "image/gif";
+  if (
+    bytes.length >= 12 &&
+    Buffer.from(bytes.subarray(0, 4)).toString("ascii") === "RIFF" &&
+    Buffer.from(bytes.subarray(8, 12)).toString("ascii") === "WEBP"
+  )
+    return "image/webp";
+  const head = Buffer.from(bytes.subarray(0, 256)).toString("utf8").trim();
+  if (head.startsWith("<svg") || (head.startsWith("<?xml") && head.includes("<svg")))
+    return "image/svg+xml";
+  return "application/octet-stream";
+};

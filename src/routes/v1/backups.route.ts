@@ -36,6 +36,45 @@ export const backupRoute = (game: Game) => {
       );
     },
   );
+  const enforceProfileReadLimit = async (c: {
+    var: { resolve: (token: typeof RateLimitService) => RateLimitService };
+    get: (key: "auth") => { userId: string } | undefined;
+  }) => {
+    await c.var.resolve(RateLimitService).consume({
+      bucket: "backup.profiles.read",
+      key: c.get("auth")!.userId,
+      limit: 60,
+      windowSeconds: 3600,
+    });
+  };
+
+  app.get("/latest/profiles", async (c) => {
+    await enforceProfileReadLimit(c);
+    return c.json(
+      await c.var
+        .resolve(BackupService)
+        .latestProfiles(c.get("auth")!.userId, game),
+    );
+  });
+  const profileId = z.object({
+    profileId: z.string().min(1).max(128),
+  });
+  app.get(
+    "/latest/profiles/:profileId/avatar",
+    standardValidator("param", profileId, validationHook),
+    async (c) => {
+      await enforceProfileReadLimit(c);
+      return c.json(
+        await c.var
+          .resolve(BackupService)
+          .latestProfileAvatar(
+            c.get("auth")!.userId,
+            game,
+            c.req.valid("param").profileId,
+          ),
+      );
+    },
+  );
   const id = z.object({ id: z.uuid() });
   app.post(
     "/:id/commit",
