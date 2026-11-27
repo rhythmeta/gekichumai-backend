@@ -1,0 +1,14 @@
+{
+  "title": "Rhythmeta backend API",
+  "server": "Current backend server.",
+  "schemas": {
+    "ErrorResponse": "Account API error envelope: `{ code, message, details }`.",
+    "OAuthError": "OAuth 2.0 runtime error envelope: `{ error, error_description }`.",
+    "JsonValue": "Any JSON value.",
+    "JsonObject": "Arbitrary JSON object."
+  },
+  "securitySchemes": {
+    "accountBearer": "Rhythmeta account access token from `/auth/v1/login`.",
+    "oauthBearer": "OAuth access token issued by `/oauth/v1/token`; scopes gate backup access."
+  }
+}

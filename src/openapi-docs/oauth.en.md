@@ -1,5 +1,3 @@
-## OAuth 2.0 / OpenID Connect integration
-
 Rhythmeta is the OAuth 2.0 / OpenID Connect provider for accounts at
 `https://dash.rhythmeta.org`. Applications are registered in the dashboard
 (**Developer** tab) and become usable after an administrator approves them.
@@ -15,7 +13,35 @@ This section describes the complete integration flow. All request and response
 schemas below are generated from the handlers and validators; use the operation
 entries for the exact shapes.
 
-### Scopes
+#### OIDC Discovery
+
+Two public, unauthenticated discovery documents expose the provider
+configuration. They are identical and derived from `OAUTH_ISSUER` and
+`APP_PUBLIC_URL`:
+
+```sh
+curl -s https://api.rhythmeta.org/.well-known/openid-configuration
+curl -s https://api.rhythmeta.org/oauth/v1/.well-known/openid-configuration
+```
+
+The issuer is `https://api.rhythmeta.org/oauth/v1`, so
+`https://api.rhythmeta.org/oauth/v1/.well-known/openid-configuration` is also
+the OpenID Connect Discovery 1.0 canonical location. Use the `issuer`,
+`authorization_endpoint`, `token_endpoint`, `userinfo_endpoint`,
+`device_authorization_endpoint`, `jwks_uri`, `scopes_supported`,
+`grant_types_supported` and `code_challenge_methods_supported` values instead of
+hard-coding them.
+
+`jwks_uri` points to `GET https://api.rhythmeta.org/oauth/v1/jwks.json`, which
+returns `{ "keys": [] }`: id_tokens are signed with **HS256 using your
+application's `client_secret`** (OIDC Core 10.1), so there are no public signing
+keys to publish. Verify `id_token` offline with that secret and check `iss`,
+`aud == client_id`, `sub`, `exp` and `iat`.
+
+CORS allows these endpoints from the origins of approved application redirect
+URIs, so browser apps can bootstrap from discovery.
+
+#### Scopes
 
 | Scope | Grants | Group |
 |---|---|---|
@@ -26,7 +52,7 @@ entries for the exact shapes.
 | `backup.write.maimaid` | Write player data on top of the latest maimaid backup (implies read) | API access |
 | `backup.write.chunithmd` | Write player data on top of the latest chunithmd backup (implies read) | API access |
 
-### 1. Authorization Code flow with PKCE
+#### 1. Authorization Code flow with PKCE
 
 PKCE with **S256 is mandatory**. Create a `code_verifier` (43-128 characters,
 `[A-Za-z0-9-._~]`), its `code_challenge = BASE64URL(SHA256(verifier))`, and a
@@ -61,7 +87,7 @@ the backup profiles the application can read.
 The authorization code is single-use and expires after **10 minutes**.
 The `redirect_uri` must exactly match a registered callback URI.
 
-### 2. Exchange the code for tokens
+#### 2. Exchange the code for tokens
 
 Send `application/x-www-form-urlencoded` or JSON; client credentials may also use
 HTTP Basic.
@@ -89,7 +115,7 @@ curl -X POST https://api.rhythmeta.org/oauth/v1/token \
 
 `id_token` is returned only when the granted scopes contain `openid`.
 
-### 3. Validate the ID token
+#### 3. Validate the ID token
 
 `id_token` is signed with **HS256 using the application `client_secret`**
 (OIDC Core 10.1), so confidential clients can verify it offline:
@@ -110,7 +136,7 @@ const { payload } = await jwtVerify(idToken, new TextEncoder().encode(clientSecr
 Keep `client_secret` on the server. Browser-only applications must exchange tokens
 through their backend.
 
-### 4. UserInfo
+#### 4. UserInfo
 
 ```bash
 curl https://api.rhythmeta.org/oauth/v1/userinfo \
@@ -131,7 +157,7 @@ curl https://api.rhythmeta.org/oauth/v1/userinfo \
 Only `sub` is returned without the `profile` scope. The access token is a bearer
 token; treat it as opaque unless you need its claims.
 
-### 5. Refresh tokens
+#### 5. Refresh tokens
 
 Refresh tokens rotate on every use; persist the new one.
 
@@ -147,7 +173,7 @@ An optional `scope` may request a subset of the granted scopes. Reusing a rotate
 token, or using one after the user revoked the authorization, returns
 `invalid_grant`.
 
-### 6. Read the latest backup
+#### 6. Read the latest backup
 
 Requires `backup.read.{game}`; the convenience endpoints return business-ready
 JSON (the server decodes the protobuf snapshot, clients never handle protobuf):
@@ -164,7 +190,7 @@ Profile restrictions set by the user are enforced on every read; `collections`
 returns `403 scope_restricted` while restrictions are active. Backup `settings`
 and third-party service links, credentials and identifiers are never returned.
 
-### 7. Applications without a callback (device flow)
+#### 7. Applications without a callback (device flow)
 
 Applications registered without redirect URIs use RFC 8628 device authorization:
 
@@ -189,7 +215,7 @@ Show `user_code` and the verification link; poll the token endpoint with
 `interval` seconds. `authorization_pending` means keep polling, `slow_down`
 increases the interval, `access_denied` and `expired_token` terminate the flow.
 
-### Errors
+#### Errors
 
 Runtime endpoints use the OAuth error envelope
 `{"error": "...", "error_description": "..."}`: `invalid_request`,
@@ -198,7 +224,7 @@ Runtime endpoints use the OAuth error envelope
 Bearer failures return `invalid_token` (401) or `insufficient_scope` (403) with a
 `WWW-Authenticate` header.
 
-### Limits and lifetimes
+#### Limits and lifetimes
 
 | Item | Value |
 |---|---|
@@ -211,7 +237,7 @@ Bearer failures return `invalid_token` (401) or `insufficient_scope` (403) with 
 | Backup reads | 300 requests/hour per authorization |
 | Backup writes | 30 requests/hour per authorization |
 
-### Security notes
+#### Security notes
 
 - Registered callback URIs must be absolute, must not contain fragments or
   credentials, and may not use `javascript:`, `vbscript:`, `data:`, `blob:`,
@@ -221,7 +247,9 @@ Bearer failures return `invalid_token` (401) or `insufficient_scope` (403) with 
 - Revoking the authorization in **Account → OAuth apps**, or an administrator
   rejecting the application, invalidates access tokens immediately.
 
-### Rate-limited / rejected requests
+#### Rate-limited / rejected requests
 
 `429` responses carry the standard account or OAuth error body; retry after the
 window indicated by the endpoint description.
+
+---

@@ -1,0 +1,14 @@
+{
+  "title": "Rhythmeta 后端 API",
+  "server": "当前后端服务器。",
+  "schemas": {
+    "ErrorResponse": "账号接口错误体：`{ code, message, details }`。",
+    "OAuthError": "OAuth 运行时错误体：`{ error, error_description }`。",
+    "JsonValue": "任意 JSON 值。",
+    "JsonObject": "任意 JSON 对象。"
+  },
+  "securitySchemes": {
+    "accountBearer": "Rhythmeta 账号 access token（来自 `/auth/v1/login`）。",
+    "oauthBearer": "由 `/oauth/v1/token` 签发的 OAuth access token；scope 决定可访问的备份数据。"
+  }
+}

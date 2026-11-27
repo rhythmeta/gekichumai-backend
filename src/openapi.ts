@@ -93,33 +93,84 @@ const METHOD_CALLS = new Set([
   "head",
 ]);
 
+/** Supported documentation locales for prose (schemas stay language-neutral). */
+export type OpenApiLocale = "en" | "zh-Hans";
+
 /**
- * Prose shown at the top of each tag section in `/docs`.
- *
- * The OAuth integration guide lives in `openapi.oauth-guide.md` so it can be
- * edited as Markdown without touching the generator. Every endpoint schema in
- * this document is still derived from the route types and Zod validators.
+ * Prose shown at the top of each tag section in `/docs`, plus the document
+ * introduction. Locale-specific Markdown lives in
+ * `src/openapi-docs/<tag>.<locale>.md`; component/security descriptions live in
+ * `src/openapi-docs/components.<locale>.json`. Every endpoint schema is still
+ * derived from the route types and Zod validators.
  */
-const loadOAuthGuide = (): string => {
+const DOCS_DIR = new URL("./openapi-docs/", import.meta.url);
+const docCache = new Map<string, string>();
+const i18nCache = new Map<OpenApiLocale, DocsI18n>();
+
+type DocsI18n = {
+  title: string;
+  server: string;
+  schemas: Record<string, string>;
+  securitySchemes: Record<string, string>;
+};
+
+const loadDoc = (name: string, locale: OpenApiLocale): string => {
+  const cacheKey = `${locale}:${name}`;
+  const cached = docCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+  let content = "";
   try {
-    return readFileSync(
-      new URL("./openapi.oauth-guide.md", import.meta.url),
+    content = readFileSync(
+      new URL(`${name}.${locale}.md`, DOCS_DIR),
       "utf8",
     ).trim();
   } catch {
-    return "OAuth 2.0 / OpenID Connect integration guide.";
+    content = "";
   }
+  docCache.set(cacheKey, content);
+  return content;
 };
 
-const TAG_DESCRIPTIONS: Readonly<Record<string, string>> = {
-  auth: "Account authentication for the dashboard: email/password (OPAQUE), MFA challenges, refresh tokens and password recovery.",
-  mfa: "Multi-factor authentication: TOTP, WebAuthn passkeys and one-time recovery codes.",
-  admin: "Administrator account management (list, create and disable accounts).",
-  oauth: loadOAuthGuide(),
-  community: "Community aliases per game: submit candidates, vote and read the approved alias sync feed.",
-  "community-admin": "Administrator moderation of community alias candidates.",
-  backups: "Signed cloud backup uploads, checksum-verified commits, listing and deletion (the latest three snapshots are kept per game).",
-  system: "Health checks for the Worker and its D1 binding.",
+const loadDocsI18n = (locale: OpenApiLocale): DocsI18n => {
+  const cached = i18nCache.get(locale);
+  if (cached) return cached;
+  const read = (target: OpenApiLocale): DocsI18n | null => {
+    try {
+      return JSON.parse(
+        readFileSync(
+          new URL(`components.${target}.json`, DOCS_DIR),
+          "utf8",
+        ),
+      ) as DocsI18n;
+    } catch {
+      return null;
+    }
+  };
+  const parsed = read(locale) ?? read("en") ?? {
+    title: "Rhythmeta backend API",
+    server: "Current backend server.",
+    schemas: {},
+    securitySchemes: {},
+  };
+  i18nCache.set(locale, parsed);
+  return parsed;
+};
+
+const otherLocale = (locale: OpenApiLocale): OpenApiLocale =>
+  locale === "en" ? "zh-Hans" : "en";
+
+const localizedDoc = (name: string, locale: OpenApiLocale): string => {
+  const content = loadDoc(name, locale);
+  if (content.length > 0) return content;
+  return loadDoc(name, otherLocale(locale));
+};
+
+const tagDescription = (
+  name: string,
+  locale: OpenApiLocale,
+): string | undefined => {
+  const content = localizedDoc(name, locale);
+  return content.length > 0 ? content : undefined;
 };
 
 // ---------------------------------------------------------------------------
@@ -162,7 +213,6 @@ const ERROR_COMPONENTS: Record<string, OpenApiSchema> = {
     additionalProperties: false,
   },
   JsonValue: {
-    description: "Any JSON value.",
     oneOf: [
       { type: "object", additionalProperties: jsonValueRef() },
       { type: "array", items: jsonValueRef() },
@@ -174,7 +224,6 @@ const ERROR_COMPONENTS: Record<string, OpenApiSchema> = {
   },
   JsonObject: {
     type: "object",
-    description: "Arbitrary JSON object.",
     additionalProperties: jsonValueRef(),
   },
 };
@@ -184,14 +233,11 @@ const SECURITY_SCHEMES: Record<string, OpenApiSchema> = {
     type: "http",
     scheme: "bearer",
     bearerFormat: "JWT",
-    description: "Rhythmeta account access token from `/auth/v1/login`.",
   },
   oauthBearer: {
     type: "http",
     scheme: "bearer",
     bearerFormat: "OAuth 2.0 access token",
-    description:
-      "OAuth access token issued by `/oauth/v1/token`; scopes gate backup access.",
   },
 };
 
@@ -265,6 +311,9 @@ const toTag = (routePath: string) => {
   const segments = routePath.split("/").filter((segment) => segment.length > 0);
   if (routePath === "/" || routePath === "/health") {
     return "system";
+  }
+  if (routePath.startsWith("/.well-known/")) {
+    return "oauth";
   }
   if (segments[0] === "oauth") {
     return "oauth";
@@ -1539,6 +1588,14 @@ const securityForPath = (
   routePath: string,
   method: string,
 ): SecurityRequirement[] | undefined => {
+  // OIDC discovery and JWKS are public metadata endpoints.
+  if (
+    routePath.startsWith("/.well-known/") ||
+    routePath.startsWith("/oauth/v1/.well-known/") ||
+    routePath === "/oauth/v1/jwks.json"
+  ) {
+    return undefined;
+  }
   if (PUBLIC_ACCOUNT_PREFIXES.some((prefix) => routePath.startsWith(prefix))) {
     return undefined;
   }
@@ -1741,8 +1798,10 @@ const fallbackRequestBody = (
 export const buildOpenApiDocument = (
   app: Hono<AppEnv>,
   env: Env,
+  locale: OpenApiLocale = "en",
 ): OpenApiDocument => {
   const typed = getTypedOperationMap();
+  const i18n = loadDocsI18n(locale);
   const paths: Record<string, OpenApiPathItem> = {};
   const tags = new Set<string>();
   const routeMap = new Map<string, RouteEntry>();
@@ -1804,32 +1863,52 @@ export const buildOpenApiDocument = (
     paths[routePath][method.toLowerCase()] = operation;
   }
 
+  const componentSchemas: Record<string, OpenApiSchema> = {
+    ...ERROR_COMPONENTS,
+    ...ZOD_COMPONENTS,
+  };
+  for (const [name, description] of Object.entries(i18n.schemas)) {
+    const schema = componentSchemas[name];
+    if (schema) {
+      componentSchemas[name] = { ...schema, description };
+    }
+  }
+  const securitySchemes: Record<string, OpenApiSchema> = {};
+  for (const [name, schema] of Object.entries(SECURITY_SCHEMES)) {
+    const description = i18n.securitySchemes[name];
+    securitySchemes[name] = description
+      ? { ...schema, description }
+      : schema;
+  }
+
   return {
     openapi: "3.1.0",
     info: {
-      title: "Rhythmeta backend API",
+      title: i18n.title,
       description:
+        localizedDoc("introduction", locale) ||
         "API specification generated from the Hono route table, TypeScript handler return types and the Zod request schemas used by each route.",
       version: "0.2.0",
     },
     servers: [
       {
         url: resolveServerUrl(env),
-        description: "Current backend server",
+        description: i18n.server,
       },
     ],
     tags: [...tags]
       .sort((a, b) => a.localeCompare(b))
-      .map((name) => ({
-        name,
-        ...(TAG_DESCRIPTIONS[name]
-          ? { description: TAG_DESCRIPTIONS[name] }
-          : {}),
-      })),
+      .map((name) => {
+        const description = tagDescription(name, locale);
+        return {
+          name,
+          ...(description ? { description } : {}),
+        };
+      }),
     paths,
     components: {
-      schemas: { ...ERROR_COMPONENTS, ...ZOD_COMPONENTS },
-      securitySchemes: SECURITY_SCHEMES,
+      schemas: componentSchemas,
+      securitySchemes,
     },
   };
 };

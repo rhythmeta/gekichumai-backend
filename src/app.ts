@@ -26,6 +26,10 @@ import { adminV1Route, accountAdminRoute } from "./routes/v1/admin.route.js";
 import { backupRoute } from "./routes/v1/backups.route.js";
 import { oauthAccountV1Route } from "./routes/v1/oauth.route.js";
 import { oauthRuntimeRoute } from "./routes/oauth.route.js";
+import {
+  oauthDiscoveryRoute,
+  oauthJwksRoute,
+} from "./routes/oauth-discovery.route.js";
 import { isAppError } from "./lib/errors.js";
 
 /**
@@ -134,7 +138,10 @@ export const createApp = () => {
         } catch {
           return null;
         }
-        if (!context.req.path.startsWith("/oauth/")) return null;
+        const isOAuthLikePath =
+          context.req.path.startsWith("/oauth/") ||
+          context.req.path.startsWith("/.well-known/");
+        if (!isOAuthLikePath) return null;
         // Third-party browser apps call /oauth/* from their own approved origin.
         try {
           const approved = await context.var
@@ -160,6 +167,9 @@ export const createApp = () => {
   app.route("/auth/v1", accountAdminRoute);
   app.route("/auth/v1", oauthAccountV1Route);
   app.route("/oauth/v1", oauthRuntimeRoute);
+  app.route("/.well-known", oauthDiscoveryRoute);
+  app.route("/oauth/v1/.well-known", oauthDiscoveryRoute);
+  app.route("/oauth/v1", oauthJwksRoute);
   for (const game of ["maimaid", "chunithmd"] as const) {
     app.route(`/${game}/v1/community`, communityV1Route);
     app.route(`/${game}/v1`, adminV1Route);
@@ -205,14 +215,26 @@ export const createApp = () => {
 };
 export const registerOpenApiRoutes = (
   app: ReturnType<typeof createApp>,
-  document: unknown,
+  englishDocument: unknown,
+  zhHansDocument: unknown,
 ) => {
-  app.get("/openapi.json", (c) => c.json(document as object));
-  // The Scalar renderer is ~107 KB of bundle that only /docs ever reads, so it
-  // loads from a CDN here instead of being inlined into the Worker.
-  app.get("/docs", (c) =>
-    c.html(
-      `<!doctype html><html><head><meta charset="utf-8"><title>Rhythmeta API</title></head><body><script id="api-reference" data-url="/openapi.json"></script><script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference"></script></body></html>`,
-    ),
+  app.get("/openapi.json", (c) => c.json(englishDocument as object));
+  app.get("/openapi.zh-Hans.json", (c) =>
+    c.json(zhHansDocument as object),
   );
+  // The Scalar renderer is ~107 KB of bundle that only /docs ever reads, so it
+  // loads from a CDN here instead of being inlined into the Worker. The page
+  // serves a single language at a time; the switcher reloads with ?lang=.
+  app.get("/docs", (c) => {
+    const language = c.req.query("lang") === "en" ? "en" : "zh-Hans";
+    const documentUrl =
+      language === "en" ? "/openapi.json" : "/openapi.zh-Hans.json";
+    const enActive = language === "en" ? " active" : "";
+    const zhActive = language === "zh-Hans" ? " active" : "";
+    const title =
+      language === "zh-Hans" ? "Rhythmeta API 文档" : "Rhythmeta API";
+    return c.html(
+      `<!doctype html><html lang="${language}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title><style>body{margin:0}.lang-switch{position:fixed;top:12px;right:16px;z-index:9999;display:flex;gap:6px;font:13px/1.4 system-ui,sans-serif;background:rgba(255,255,255,.9);border:1px solid rgba(0,0,0,.12);border-radius:999px;padding:4px;backdrop-filter:blur(8px)}.lang-switch a{padding:4px 10px;border-radius:999px;color:#444;text-decoration:none}.lang-switch a.active{background:#111;color:#fff}</style></head><body><nav class="lang-switch" aria-label="Documentation language"><a href="/docs?lang=en" class="lang-link${enActive}">English</a><a href="/docs?lang=zh-Hans" class="lang-link${zhActive}">中文</a></nav><script id="api-reference" data-url="${documentUrl}"></script><script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference"></script></body></html>`,
+    );
+  });
 };

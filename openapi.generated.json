@@ -2,47 +2,47 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Rhythmeta backend API",
-    "description": "API specification generated from the Hono route table, TypeScript handler return types and the Zod request schemas used by each route.",
+    "description": "`rhythmeta-backend` serves the shared Rhythmeta accounts used by maimaid and chunithmd: account authentication, community aliases, cloud backups and the OAuth 2.0 / OpenID Connect developer platform. It runs on Cloudflare Workers with D1 and a public R2 backup bucket.\n\n- **Base URL**: `https://api.rhythmeta.org`\n- **Account authentication**: send a Rhythmeta account access token as `Authorization: Bearer <token>`; obtain one from `/auth/v1/login` (or the MFA/passkey challenges).\n- **OAuth authentication**: third-party applications use OAuth access tokens issued by `/oauth/v1/token`; see the `oauth` section for the complete flow.\n- **Games**: backup and community routes are game-scoped under `/maimaid/...` and `/chunithmd/...`.\n- **Error bodies**: account routes return `{ \"code\", \"message\", \"details\" }`; OAuth runtime endpoints return `{ \"error\", \"error_description\" }`.\n- **Rate limits**: throttled endpoints return `429`; limits are documented per section.\n- **This document**: generated from the Hono route table, TypeScript handler return types and the Zod validators used by each route. The raw document is available at `/openapi.json`, and the JSON viewer at `/docs`.",
     "version": "0.2.0"
   },
   "servers": [
     {
       "url": "https://api.rhythmeta.org",
-      "description": "Current backend server"
+      "description": "Current backend server."
     }
   ],
   "tags": [
     {
       "name": "admin",
-      "description": "Administrator account management (list, create and disable accounts)."
+      "description": "Administrator-only account management. Every endpoint here requires an administrator access token and returns `403` for ordinary accounts.\n\n- `GET /auth/v1/admin/context` — confirms the caller is an administrator and returns `{ userId, email, isAdmin }`; use it to gate admin UIs.\n- `GET /auth/v1/admin/users` — paginated account list (`limit` 1-200, default 30; `offset`). Each row includes handle, email, status, MFA summary and timestamps.\n- `POST /auth/v1/admin/users:start` / `users:finish` — creates an account with OPAQUE; the finish step returns the new user and `201`.\n- `DELETE /auth/v1/admin/users/{userId}` — disables the account, bumps its `authVersion` and marks its backups for deletion. Community records keep their attribution.\n\nDeleted accounts cannot authenticate; administrators cannot delete their own account through this endpoint."
     },
     {
       "name": "auth",
-      "description": "Account authentication for the dashboard: email/password (OPAQUE), MFA challenges, refresh tokens and password recovery."
+      "description": "Account authentication and session management for the dashboard and the first-party apps.\n\n**Password protocol.** Passwords use OPAQUE: the client calls `register:start` / `register:finish` to create an account, and `login:start` / `login:finish` to prove the password without sending it. Legacy bcrypt accounts can still use `POST /auth/v1/login` with `{ email, password }`; when MFA is enabled the response contains `mfaRequired` and a `challengeToken` instead of tokens, which must be completed through the MFA challenge endpoints.\n\n**Sessions.** `POST /auth/v1/refresh` rotates a refresh token and returns a new access token. Refresh tokens are single-use; reusing one is rejected. `POST /auth/v1/logout` revokes a refresh token. Access tokens are short-lived JWTs (15 minutes by default) and are invalidated when the account's `authVersion` changes (password reset, MFA change, administrator disabling the account).\n\n**Email verification and password reset.** `GET /auth/v1/verify-email?token=...` completes verification and redirects to the dashboard; `POST /auth/v1/verification:resend` sends a new link. `POST /auth/v1/forgot-password` sends a reset link, and the reset itself uses `reset-password:start` / `reset-password:finish` with OPAQUE (a legacy `POST /auth/v1/password-reset` is also available).\n\n**Profile.** `GET /auth/v1/me` returns the signed-in identity; `PATCH /auth/v1/me` changes the public username and keeps or reallocates the `#xxxx` discriminator.\n\n**First-party app handoff.** A signed-in dashboard session can create a single-use code with `POST /auth/v1/session:create` for `maimaid` or `chunithmd` (exact callback URI plus an S256 PKCE challenge). The app exchanges it with `POST /auth/v1/session:exchange` to receive its own token pair.\n\n**Limits.** Login attempts are limited per IP (10/minute), registrations per IP (5/10 minutes), and password-reset / resend emails per address and IP. Rate limiting returns `429`."
     },
     {
       "name": "backups",
-      "description": "Signed cloud backup uploads, checksum-verified commits, listing and deletion (the latest three snapshots are kept per game)."
+      "description": "Manual cloud backups of personal data for each game. All endpoints require an account access token and are scoped to `/maimaid/v1/backups` or `/chunithmd/v1/backups`.\n\n**Upload flow.**\n1. `POST /{game}/v1/backups` registers an upload and returns `{ id, uploadUrl, expiresIn, headers }`. Send the gzipped protobuf snapshot to `uploadUrl` (R2/S3 presigned `PUT`) with the returned headers; the URL expires after 5 minutes.\n2. `POST /{game}/v1/backups/{id}/commit` verifies the SHA-256, compressed size and uncompressed size, then makes the snapshot ready. Commit is idempotent and safe to retry.\n3. `GET /{game}/v1/backups` lists the latest ready snapshots (newest first) with download URLs and metadata.\n4. `DELETE /{game}/v1/backups/{id}` removes a snapshot.\n\n**Limits and retention.** At most three pending uploads per game may exist at once, and only the newest three ready snapshots are retained. Compressed size must be ≤ 64 MiB and uncompressed size ≤ 512 MiB. Download URLs are bearer links: keep them private and never log or embed them in referrers. Objects are served with `Cache-Control: no-store`.\n\n**Snapshot contract.** `protocol/backup.proto` defines the wire format; clients gzip the protobuf once and hash the compressed bytes. The dashboard and OAuth API expose decoded JSON views; settings and third-party service credentials inside a snapshot are never returned by the OAuth API."
     },
     {
       "name": "community",
-      "description": "Community aliases per game: submit candidates, vote and read the approved alias sync feed."
+      "description": "Community alias suggestions for each game. Aliases are submitted as candidates, voted on by the community and optionally moderated by administrators. All endpoints are scoped to `/maimaid/v1/community` or `/chunithmd/v1/community`.\n\n**Candidate lifecycle.** A submission becomes a `voting` candidate for 72 hours. At settlement a candidate is **approved** when it has at least three support votes and a positive net score (support minus oppose); otherwise it is **rejected**. Settled candidates are exported to the approved alias table used by the clients.\n\n- `POST /{game}/v1/community/candidates` — submit a candidate (`songIdentifier`, `aliasText`, optional `deviceLocalDate` and `tzOffsetMinutes`). Each account may submit at most **5 candidates per game per local day**. Duplicates and aliases rejected manually by an administrator are refused.\n- `GET /{game}/v1/community/candidates:votingBoard` — paginated board of active candidates (`limit` 1-200, default 120; `offset`) with vote counts.\n- `GET /{game}/v1/community/candidates:my` — the caller's own candidates, optionally filtered by `songIdentifier`.\n- `GET /{game}/v1/community/candidates:dailyCount` — remaining daily submission quota for the caller.\n- `POST /{game}/v1/community/candidates/{candidateId}:vote` — vote `1` (support) or `-1` (oppose); one vote per account per candidate, changeable while voting is open.\n- `GET /{game}/v1/community/aliases:sync` — export of approved aliases for client synchronization (`limit` up to 200). Results include `complete: true`.\n\nSubmitting and voting require an account token; the voting board and alias sync are public."
     },
     {
       "name": "community-admin",
-      "description": "Administrator moderation of community alias candidates."
+      "description": "Administrator moderation for community aliases. All endpoints require an administrator access token and are scoped per game.\n\n- `GET /{game}/v1/admin/dashboard` — candidate statistics: totals by status, expired voting candidates, candidates closing soon and today's submissions.\n- `GET /{game}/v1/admin/candidates` — paginated moderation list. Supports `status`, free-text `search`, `sort` (`newest`, `oldest`, `deadline_asc`, `supports`, `opposes`), `limit` (1-200) and `offset`.\n- `POST /{game}/v1/admin/candidates` — create a candidate directly as `voting` (default) or `approved`.\n- `POST /{game}/v1/admin/candidates/{candidateId}:setStatus` — force `voting`, `approved` or `rejected`. Manual rejection is recorded as `admin_manual` and prevents the alias from being resubmitted.\n- `POST /{game}/v1/admin/candidates/{candidateId}:updateVoteWindow` — change `voteCloseAt` (ISO 8601) for a candidate that is still voting.\n\nApproving or rejecting a candidate keeps the approved-alias export consistent for clients."
     },
     {
       "name": "mfa",
-      "description": "Multi-factor authentication: TOTP, WebAuthn passkeys and one-time recovery codes."
+      "description": "Multi-factor authentication for Rhythmeta accounts: TOTP apps, WebAuthn passkeys and one-time recovery codes. Every endpoint in this section requires an account access token except the login challenges, which are driven by a `challengeToken` returned from `/auth/v1/login`.\n\n**Status.** `GET /auth/v1/mfa/status` reports whether MFA is enabled, which methods exist and how many passkeys / recovery codes remain.\n\n**TOTP.** `POST /auth/v1/mfa/totp:startSetup` returns a Base32 secret and `otpauth://` URI; confirm with `POST /auth/v1/mfa/totp:confirmSetup` and the current 6-digit code; disable with `POST /auth/v1/mfa/totp:disable`.\n\n**Passkeys.** `passkeys:startRegistration` returns WebAuthn creation options (relying party `rhythmeta.org`), `passkeys:finishRegistration` stores the credential. `GET /auth/v1/mfa/passkeys` lists credentials, `PATCH /auth/v1/mfa/passkey/{credentialId}` renames one, `DELETE` removes it. For passwordless login, `POST /auth/v1/passkeys:startLogin` and `POST /auth/v1/passkeys:finishLogin` issue a token pair directly.\n\n**Recovery codes.** `GET /auth/v1/mfa/backup-codes` reports how many unused codes remain; `POST /auth/v1/mfa/backup-codes:regenerate` invalidates the old set and returns new plaintext codes exactly once — store them offline.\n\n**Login challenges.** After `/auth/v1/login` responds with `mfaRequired`, finish with one of `challenges:verifyTotp`, `challenges:verifyPasskey` or `challenges:verifyBackupCode`. A `challengeToken` is short-lived and single-use.\n\nAll operations require the account to have a verified email address, and changing MFA factors bumps `authVersion`, which invalidates existing access tokens."
     },
     {
       "name": "oauth",
-      "description": "## OAuth 2.0 / OpenID Connect integration\n\nRhythmeta is the OAuth 2.0 / OpenID Connect provider for accounts at\n`https://dash.rhythmeta.org`. Applications are registered in the dashboard\n(**Developer** tab) and become usable after an administrator approves them.\n\n- **Issuer**: `https://api.rhythmeta.org/oauth/v1`\n- **Authorization page** (browser): `https://dash.rhythmeta.org/oauth/authorize`\n- **Device verification page**: `https://dash.rhythmeta.org/oauth/device`\n- **Token endpoint**: `POST https://api.rhythmeta.org/oauth/v1/token`\n- **UserInfo endpoint**: `GET https://api.rhythmeta.org/oauth/v1/userinfo`\n- **Backup data**: `GET/PUT https://api.rhythmeta.org/oauth/v1/backup/{game}/latest...`\n\nThis section describes the complete integration flow. All request and response\nschemas below are generated from the handlers and validators; use the operation\nentries for the exact shapes.\n\n### Scopes\n\n| Scope | Grants | Group |\n|---|---|---|\n| `openid` | Authenticate the user and return a stable `sub` | Sign-in & identity |\n| `profile` | Profile claims (`handle`, `username`, `email`, ...) | API access |\n| `backup.read.maimaid` | Read player data from the latest maimaid backup | API access |\n| `backup.read.chunithmd` | Read player data from the latest chunithmd backup | API access |\n| `backup.write.maimaid` | Write player data on top of the latest maimaid backup (implies read) | API access |\n| `backup.write.chunithmd` | Write player data on top of the latest chunithmd backup (implies read) | API access |\n\n### 1. Authorization Code flow with PKCE\n\nPKCE with **S256 is mandatory**. Create a `code_verifier` (43-128 characters,\n`[A-Za-z0-9-._~]`), its `code_challenge = BASE64URL(SHA256(verifier))`, and a\nrandom `state`:\n\n```js\nconst crypto = require(\"node:crypto\");\nconst verifier = crypto.randomBytes(32).toString(\"base64url\"); // 43 chars\nconst challenge = crypto.createHash(\"sha256\").update(verifier).digest(\"base64url\");\nconst state = crypto.randomBytes(16).toString(\"base64url\");\n```\n\nRedirect the user agent to the authorization page:\n\n```\nhttps://dash.rhythmeta.org/oauth/authorize\n  ?client_id=YOUR_CLIENT_ID\n  &redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback\n  &response_type=code\n  &scope=openid%20profile%20backup.read.maimaid\n  &state=YOUR_STATE\n  &code_challenge=YOUR_CHALLENGE\n  &code_challenge_method=S256\n```\n\nThe user signs in to the dashboard, reviews the requested scopes and may restrict\nthe backup profiles the application can read.\n\n- Approve: `302 {redirect_uri}?code=...&state=...`\n- Deny: `302 {redirect_uri}?error=access_denied&state=...`\n\nThe authorization code is single-use and expires after **10 minutes**.\nThe `redirect_uri` must exactly match a registered callback URI.\n\n### 2. Exchange the code for tokens\n\nSend `application/x-www-form-urlencoded` or JSON; client credentials may also use\nHTTP Basic.\n\n```bash\ncurl -X POST https://api.rhythmeta.org/oauth/v1/token \\\n  -d grant_type=authorization_code \\\n  -d code=\"$CODE\" \\\n  -d redirect_uri=\"$REDIRECT_URI\" \\\n  -d client_id=\"$CLIENT_ID\" \\\n  -d client_secret=\"$CLIENT_SECRET\" \\\n  -d code_verifier=\"$VERIFIER\"\n```\n\n```json\n{\n  \"access_token\": \"eyJ...\",\n  \"token_type\": \"Bearer\",\n  \"expires_in\": 3600,\n  \"refresh_token\": \"opaque\",\n  \"scope\": \"openid profile backup.read.maimaid\",\n  \"id_token\": \"eyJ...\"\n}\n```\n\n`id_token` is returned only when the granted scopes contain `openid`.\n\n### 3. Validate the ID token\n\n`id_token` is signed with **HS256 using the application `client_secret`**\n(OIDC Core 10.1), so confidential clients can verify it offline:\n\n```js\nimport { jwtVerify } from \"jose\";\n\nconst { payload } = await jwtVerify(idToken, new TextEncoder().encode(clientSecret), {\n  issuer: \"https://api.rhythmeta.org/oauth/v1\",\n  audience: clientId,\n  algorithms: [\"HS256\"],\n});\n// payload.sub -> stable user id\n// handle, username, username_discriminator, email, email_verified\n// (the last five only when the `profile` scope was granted)\n```\n\nKeep `client_secret` on the server. Browser-only applications must exchange tokens\nthrough their backend.\n\n### 4. UserInfo\n\n```bash\ncurl https://api.rhythmeta.org/oauth/v1/userinfo \\\n  -H \"Authorization: Bearer $ACCESS_TOKEN\"\n```\n\n```json\n{\n  \"sub\": \"user-uuid\",\n  \"handle\": \"Shiko#1234\",\n  \"username\": \"Shiko\",\n  \"usernameDiscriminator\": \"1234\",\n  \"email\": \"user@example.com\",\n  \"emailVerified\": true\n}\n```\n\nOnly `sub` is returned without the `profile` scope. The access token is a bearer\ntoken; treat it as opaque unless you need its claims.\n\n### 5. Refresh tokens\n\nRefresh tokens rotate on every use; persist the new one.\n\n```bash\ncurl -X POST https://api.rhythmeta.org/oauth/v1/token \\\n  -d grant_type=refresh_token \\\n  -d refresh_token=\"$REFRESH_TOKEN\" \\\n  -d client_id=\"$CLIENT_ID\" \\\n  -d client_secret=\"$CLIENT_SECRET\"\n```\n\nAn optional `scope` may request a subset of the granted scopes. Reusing a rotated\ntoken, or using one after the user revoked the authorization, returns\n`invalid_grant`.\n\n### 6. Read the latest backup\n\nRequires `backup.read.{game}`; the convenience endpoints return business-ready\nJSON (the server decodes the protobuf snapshot, clients never handle protobuf):\n\n```bash\ncurl -H \"Authorization: Bearer $ACCESS_TOKEN\" \\\n  https://api.rhythmeta.org/oauth/v1/backup/maimaid/latest/summary\n\ncurl -H \"Authorization: Bearer $ACCESS_TOKEN\" \\\n  \"https://api.rhythmeta.org/oauth/v1/backup/maimaid/latest/scores?limit=50&sort=achievement&order=desc\"\n```\n\nProfile restrictions set by the user are enforced on every read; `collections`\nreturns `403 scope_restricted` while restrictions are active. Backup `settings`\nand third-party service links, credentials and identifiers are never returned.\n\n### 7. Applications without a callback (device flow)\n\nApplications registered without redirect URIs use RFC 8628 device authorization:\n\n```bash\ncurl -X POST https://api.rhythmeta.org/oauth/v1/device_authorization \\\n  -d client_id=\"$CLIENT_ID\" -d client_secret=\"$CLIENT_SECRET\"\n```\n\n```json\n{\n  \"device_code\": \"opaque\",\n  \"user_code\": \"BCDF-GHJK\",\n  \"verification_uri\": \"https://dash.rhythmeta.org/oauth/device\",\n  \"verification_uri_complete\": \"https://dash.rhythmeta.org/oauth/device?user_code=BCDF-GHJK\",\n  \"expires_in\": 600,\n  \"interval\": 5\n}\n```\n\nShow `user_code` and the verification link; poll the token endpoint with\n`grant_type=urn:ietf:params:oauth:grant-type:device_code` and `device_code` every\n`interval` seconds. `authorization_pending` means keep polling, `slow_down`\nincreases the interval, `access_denied` and `expired_token` terminate the flow.\n\n### Errors\n\nRuntime endpoints use the OAuth error envelope\n`{\"error\": \"...\", \"error_description\": \"...\"}`: `invalid_request`,\n`invalid_client`, `invalid_grant`, `invalid_scope`, `unsupported_grant_type`,\n`authorization_pending`, `slow_down`, `access_denied`, `expired_token`.\nBearer failures return `invalid_token` (401) or `insufficient_scope` (403) with a\n`WWW-Authenticate` header.\n\n### Limits and lifetimes\n\n| Item | Value |\n|---|---|\n| Authorization code | 10 minutes, single use |\n| Device code | 10 minutes, poll interval 5 seconds |\n| Access token | 1 hour |\n| Refresh token | 30 days, rotated on use |\n| Token endpoint | 60 requests/minute per client |\n| Device authorization | 20 requests/hour per client |\n| Backup reads | 300 requests/hour per authorization |\n| Backup writes | 30 requests/hour per authorization |\n\n### Security notes\n\n- Registered callback URIs must be absolute, must not contain fragments or\n  credentials, and may not use `javascript:`, `vbscript:`, `data:`, `blob:`,\n  `file:` or `about:` schemes.\n- Always verify `state`; always use PKCE; never expose `client_secret` to a\n  browser or mobile binary.\n- Revoking the authorization in **Account → OAuth apps**, or an administrator\n  rejecting the application, invalidates access tokens immediately.\n\n### Rate-limited / rejected requests\n\n`429` responses carry the standard account or OAuth error body; retry after the\nwindow indicated by the endpoint description."
+      "description": "Rhythmeta is the OAuth 2.0 / OpenID Connect provider for accounts at\n`https://dash.rhythmeta.org`. Applications are registered in the dashboard\n(**Developer** tab) and become usable after an administrator approves them.\n\n- **Issuer**: `https://api.rhythmeta.org/oauth/v1`\n- **Authorization page** (browser): `https://dash.rhythmeta.org/oauth/authorize`\n- **Device verification page**: `https://dash.rhythmeta.org/oauth/device`\n- **Token endpoint**: `POST https://api.rhythmeta.org/oauth/v1/token`\n- **UserInfo endpoint**: `GET https://api.rhythmeta.org/oauth/v1/userinfo`\n- **Backup data**: `GET/PUT https://api.rhythmeta.org/oauth/v1/backup/{game}/latest...`\n\nThis section describes the complete integration flow. All request and response\nschemas below are generated from the handlers and validators; use the operation\nentries for the exact shapes.\n\n#### OIDC Discovery\n\nTwo public, unauthenticated discovery documents expose the provider\nconfiguration. They are identical and derived from `OAUTH_ISSUER` and\n`APP_PUBLIC_URL`:\n\n```sh\ncurl -s https://api.rhythmeta.org/.well-known/openid-configuration\ncurl -s https://api.rhythmeta.org/oauth/v1/.well-known/openid-configuration\n```\n\nThe issuer is `https://api.rhythmeta.org/oauth/v1`, so\n`https://api.rhythmeta.org/oauth/v1/.well-known/openid-configuration` is also\nthe OpenID Connect Discovery 1.0 canonical location. Use the `issuer`,\n`authorization_endpoint`, `token_endpoint`, `userinfo_endpoint`,\n`device_authorization_endpoint`, `jwks_uri`, `scopes_supported`,\n`grant_types_supported` and `code_challenge_methods_supported` values instead of\nhard-coding them.\n\n`jwks_uri` points to `GET https://api.rhythmeta.org/oauth/v1/jwks.json`, which\nreturns `{ \"keys\": [] }`: id_tokens are signed with **HS256 using your\napplication's `client_secret`** (OIDC Core 10.1), so there are no public signing\nkeys to publish. Verify `id_token` offline with that secret and check `iss`,\n`aud == client_id`, `sub`, `exp` and `iat`.\n\nCORS allows these endpoints from the origins of approved application redirect\nURIs, so browser apps can bootstrap from discovery.\n\n#### Scopes\n\n| Scope | Grants | Group |\n|---|---|---|\n| `openid` | Authenticate the user and return a stable `sub` | Sign-in & identity |\n| `profile` | Profile claims (`handle`, `username`, `email`, ...) | API access |\n| `backup.read.maimaid` | Read player data from the latest maimaid backup | API access |\n| `backup.read.chunithmd` | Read player data from the latest chunithmd backup | API access |\n| `backup.write.maimaid` | Write player data on top of the latest maimaid backup (implies read) | API access |\n| `backup.write.chunithmd` | Write player data on top of the latest chunithmd backup (implies read) | API access |\n\n#### 1. Authorization Code flow with PKCE\n\nPKCE with **S256 is mandatory**. Create a `code_verifier` (43-128 characters,\n`[A-Za-z0-9-._~]`), its `code_challenge = BASE64URL(SHA256(verifier))`, and a\nrandom `state`:\n\n```js\nconst crypto = require(\"node:crypto\");\nconst verifier = crypto.randomBytes(32).toString(\"base64url\"); // 43 chars\nconst challenge = crypto.createHash(\"sha256\").update(verifier).digest(\"base64url\");\nconst state = crypto.randomBytes(16).toString(\"base64url\");\n```\n\nRedirect the user agent to the authorization page:\n\n```\nhttps://dash.rhythmeta.org/oauth/authorize\n  ?client_id=YOUR_CLIENT_ID\n  &redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback\n  &response_type=code\n  &scope=openid%20profile%20backup.read.maimaid\n  &state=YOUR_STATE\n  &code_challenge=YOUR_CHALLENGE\n  &code_challenge_method=S256\n```\n\nThe user signs in to the dashboard, reviews the requested scopes and may restrict\nthe backup profiles the application can read.\n\n- Approve: `302 {redirect_uri}?code=...&state=...`\n- Deny: `302 {redirect_uri}?error=access_denied&state=...`\n\nThe authorization code is single-use and expires after **10 minutes**.\nThe `redirect_uri` must exactly match a registered callback URI.\n\n#### 2. Exchange the code for tokens\n\nSend `application/x-www-form-urlencoded` or JSON; client credentials may also use\nHTTP Basic.\n\n```bash\ncurl -X POST https://api.rhythmeta.org/oauth/v1/token \\\n  -d grant_type=authorization_code \\\n  -d code=\"$CODE\" \\\n  -d redirect_uri=\"$REDIRECT_URI\" \\\n  -d client_id=\"$CLIENT_ID\" \\\n  -d client_secret=\"$CLIENT_SECRET\" \\\n  -d code_verifier=\"$VERIFIER\"\n```\n\n```json\n{\n  \"access_token\": \"eyJ...\",\n  \"token_type\": \"Bearer\",\n  \"expires_in\": 3600,\n  \"refresh_token\": \"opaque\",\n  \"scope\": \"openid profile backup.read.maimaid\",\n  \"id_token\": \"eyJ...\"\n}\n```\n\n`id_token` is returned only when the granted scopes contain `openid`.\n\n#### 3. Validate the ID token\n\n`id_token` is signed with **HS256 using the application `client_secret`**\n(OIDC Core 10.1), so confidential clients can verify it offline:\n\n```js\nimport { jwtVerify } from \"jose\";\n\nconst { payload } = await jwtVerify(idToken, new TextEncoder().encode(clientSecret), {\n  issuer: \"https://api.rhythmeta.org/oauth/v1\",\n  audience: clientId,\n  algorithms: [\"HS256\"],\n});\n// payload.sub -> stable user id\n// handle, username, username_discriminator, email, email_verified\n// (the last five only when the `profile` scope was granted)\n```\n\nKeep `client_secret` on the server. Browser-only applications must exchange tokens\nthrough their backend.\n\n#### 4. UserInfo\n\n```bash\ncurl https://api.rhythmeta.org/oauth/v1/userinfo \\\n  -H \"Authorization: Bearer $ACCESS_TOKEN\"\n```\n\n```json\n{\n  \"sub\": \"user-uuid\",\n  \"handle\": \"Shiko#1234\",\n  \"username\": \"Shiko\",\n  \"usernameDiscriminator\": \"1234\",\n  \"email\": \"user@example.com\",\n  \"emailVerified\": true\n}\n```\n\nOnly `sub` is returned without the `profile` scope. The access token is a bearer\ntoken; treat it as opaque unless you need its claims.\n\n#### 5. Refresh tokens\n\nRefresh tokens rotate on every use; persist the new one.\n\n```bash\ncurl -X POST https://api.rhythmeta.org/oauth/v1/token \\\n  -d grant_type=refresh_token \\\n  -d refresh_token=\"$REFRESH_TOKEN\" \\\n  -d client_id=\"$CLIENT_ID\" \\\n  -d client_secret=\"$CLIENT_SECRET\"\n```\n\nAn optional `scope` may request a subset of the granted scopes. Reusing a rotated\ntoken, or using one after the user revoked the authorization, returns\n`invalid_grant`.\n\n#### 6. Read the latest backup\n\nRequires `backup.read.{game}`; the convenience endpoints return business-ready\nJSON (the server decodes the protobuf snapshot, clients never handle protobuf):\n\n```bash\ncurl -H \"Authorization: Bearer $ACCESS_TOKEN\" \\\n  https://api.rhythmeta.org/oauth/v1/backup/maimaid/latest/summary\n\ncurl -H \"Authorization: Bearer $ACCESS_TOKEN\" \\\n  \"https://api.rhythmeta.org/oauth/v1/backup/maimaid/latest/scores?limit=50&sort=achievement&order=desc\"\n```\n\nProfile restrictions set by the user are enforced on every read; `collections`\nreturns `403 scope_restricted` while restrictions are active. Backup `settings`\nand third-party service links, credentials and identifiers are never returned.\n\n#### 7. Applications without a callback (device flow)\n\nApplications registered without redirect URIs use RFC 8628 device authorization:\n\n```bash\ncurl -X POST https://api.rhythmeta.org/oauth/v1/device_authorization \\\n  -d client_id=\"$CLIENT_ID\" -d client_secret=\"$CLIENT_SECRET\"\n```\n\n```json\n{\n  \"device_code\": \"opaque\",\n  \"user_code\": \"BCDF-GHJK\",\n  \"verification_uri\": \"https://dash.rhythmeta.org/oauth/device\",\n  \"verification_uri_complete\": \"https://dash.rhythmeta.org/oauth/device?user_code=BCDF-GHJK\",\n  \"expires_in\": 600,\n  \"interval\": 5\n}\n```\n\nShow `user_code` and the verification link; poll the token endpoint with\n`grant_type=urn:ietf:params:oauth:grant-type:device_code` and `device_code` every\n`interval` seconds. `authorization_pending` means keep polling, `slow_down`\nincreases the interval, `access_denied` and `expired_token` terminate the flow.\n\n#### Errors\n\nRuntime endpoints use the OAuth error envelope\n`{\"error\": \"...\", \"error_description\": \"...\"}`: `invalid_request`,\n`invalid_client`, `invalid_grant`, `invalid_scope`, `unsupported_grant_type`,\n`authorization_pending`, `slow_down`, `access_denied`, `expired_token`.\nBearer failures return `invalid_token` (401) or `insufficient_scope` (403) with a\n`WWW-Authenticate` header.\n\n#### Limits and lifetimes\n\n| Item | Value |\n|---|---|\n| Authorization code | 10 minutes, single use |\n| Device code | 10 minutes, poll interval 5 seconds |\n| Access token | 1 hour |\n| Refresh token | 30 days, rotated on use |\n| Token endpoint | 60 requests/minute per client |\n| Device authorization | 20 requests/hour per client |\n| Backup reads | 300 requests/hour per authorization |\n| Backup writes | 30 requests/hour per authorization |\n\n#### Security notes\n\n- Registered callback URIs must be absolute, must not contain fragments or\n  credentials, and may not use `javascript:`, `vbscript:`, `data:`, `blob:`,\n  `file:` or `about:` schemes.\n- Always verify `state`; always use PKCE; never expose `client_secret` to a\n  browser or mobile binary.\n- Revoking the authorization in **Account → OAuth apps**, or an administrator\n  rejecting the application, invalidates access tokens immediately.\n\n#### Rate-limited / rejected requests\n\n`429` responses carry the standard account or OAuth error body; retry after the\nwindow indicated by the endpoint description.\n\n---"
     },
     {
       "name": "system",
-      "description": "Health checks for the Worker and its D1 binding."
+      "description": "Health and readiness checks for the Worker and its D1 binding, plus the manual trigger for the community vote settlement cycle.\n\n- `GET /` — service banner (`{ name, status }`).\n- `GET /health` — liveness probe returning `{ message, service, timestamp }`.\n- `GET /health/database` — executes `SELECT 1` against D1 to prove the binding is reachable.\n- `POST /{game}/v1/admin:rollCycle` — settles every community alias candidate whose vote window has closed. The minute cron runs this automatically; the endpoint exists for administrators who need to settle immediately. It requires an administrator account token.\n\nThese endpoints are public and intended for uptime monitors. They never expose credentials or configuration."
     }
   ],
   "paths": {
@@ -11364,6 +11364,428 @@
         ]
       }
     },
+    "/.well-known/openid-configuration": {
+      "get": {
+        "operationId": "get_well_known_openid_configuration",
+        "tags": [
+          "oauth"
+        ],
+        "summary": "GET /.well-known/openid-configuration",
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "issuer": {
+                      "type": "string"
+                    },
+                    "authorization_endpoint": {
+                      "type": "string"
+                    },
+                    "token_endpoint": {
+                      "type": "string"
+                    },
+                    "userinfo_endpoint": {
+                      "type": "string"
+                    },
+                    "jwks_uri": {
+                      "type": "string"
+                    },
+                    "device_authorization_endpoint": {
+                      "type": "string"
+                    },
+                    "response_types_supported": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "response_modes_supported": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "grant_types_supported": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "token_endpoint_auth_methods_supported": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "code_challenge_methods_supported": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "scopes_supported": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "subject_types_supported": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "id_token_signing_alg_values_supported": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "claims_supported": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "claims_parameter_supported": {
+                      "type": "boolean"
+                    },
+                    "request_parameter_supported": {
+                      "type": "boolean"
+                    },
+                    "request_uri_parameter_supported": {
+                      "type": "boolean"
+                    },
+                    "require_request_uri_registration": {
+                      "type": "boolean"
+                    },
+                    "service_documentation": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "issuer",
+                    "authorization_endpoint",
+                    "token_endpoint",
+                    "userinfo_endpoint",
+                    "jwks_uri",
+                    "device_authorization_endpoint",
+                    "response_types_supported",
+                    "response_modes_supported",
+                    "grant_types_supported",
+                    "token_endpoint_auth_methods_supported",
+                    "code_challenge_methods_supported",
+                    "scopes_supported",
+                    "subject_types_supported",
+                    "id_token_signing_alg_values_supported",
+                    "claims_supported",
+                    "claims_parameter_supported",
+                    "request_parameter_supported",
+                    "request_uri_parameter_supported",
+                    "require_request_uri_registration",
+                    "service_documentation"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Unexpected error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/oauth/v1/.well-known/openid-configuration": {
+      "get": {
+        "operationId": "get_oauth_v1__well_known_openid_configuration",
+        "tags": [
+          "oauth"
+        ],
+        "summary": "GET /oauth/v1/.well-known/openid-configuration",
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "issuer": {
+                      "type": "string"
+                    },
+                    "authorization_endpoint": {
+                      "type": "string"
+                    },
+                    "token_endpoint": {
+                      "type": "string"
+                    },
+                    "userinfo_endpoint": {
+                      "type": "string"
+                    },
+                    "jwks_uri": {
+                      "type": "string"
+                    },
+                    "device_authorization_endpoint": {
+                      "type": "string"
+                    },
+                    "response_types_supported": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "response_modes_supported": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "grant_types_supported": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "token_endpoint_auth_methods_supported": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "code_challenge_methods_supported": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "scopes_supported": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "subject_types_supported": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "id_token_signing_alg_values_supported": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "claims_supported": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "claims_parameter_supported": {
+                      "type": "boolean"
+                    },
+                    "request_parameter_supported": {
+                      "type": "boolean"
+                    },
+                    "request_uri_parameter_supported": {
+                      "type": "boolean"
+                    },
+                    "require_request_uri_registration": {
+                      "type": "boolean"
+                    },
+                    "service_documentation": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "issuer",
+                    "authorization_endpoint",
+                    "token_endpoint",
+                    "userinfo_endpoint",
+                    "jwks_uri",
+                    "device_authorization_endpoint",
+                    "response_types_supported",
+                    "response_modes_supported",
+                    "grant_types_supported",
+                    "token_endpoint_auth_methods_supported",
+                    "code_challenge_methods_supported",
+                    "scopes_supported",
+                    "subject_types_supported",
+                    "id_token_signing_alg_values_supported",
+                    "claims_supported",
+                    "claims_parameter_supported",
+                    "request_parameter_supported",
+                    "request_uri_parameter_supported",
+                    "require_request_uri_registration",
+                    "service_documentation"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Unexpected error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/oauth/v1/jwks.json": {
+      "get": {
+        "operationId": "get_oauth_v1_jwks_json",
+        "tags": [
+          "oauth"
+        ],
+        "summary": "GET /oauth/v1/jwks.json",
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "keys": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "kty": {
+                            "type": "string"
+                          },
+                          "kid": {
+                            "type": "string"
+                          },
+                          "use": {
+                            "type": "string"
+                          },
+                          "alg": {
+                            "type": "string"
+                          },
+                          "crv": {
+                            "type": "string"
+                          },
+                          "x": {
+                            "type": "string"
+                          },
+                          "y": {
+                            "type": "string"
+                          },
+                          "n": {
+                            "type": "string"
+                          },
+                          "e": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kty"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": [
+                    "keys"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Unexpected error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/maimaid/v1/community/candidates": {
       "post": {
         "operationId": "post_maimaid_v1_community_candidates",
@@ -17163,7 +17585,8 @@
           "code",
           "message"
         ],
-        "additionalProperties": false
+        "additionalProperties": false,
+        "description": "Account API error envelope: `{ code, message, details }`."
       },
       "OAuthError": {
         "type": "object",
@@ -17179,10 +17602,10 @@
           "error",
           "error_description"
         ],
-        "additionalProperties": false
+        "additionalProperties": false,
+        "description": "OAuth 2.0 runtime error envelope: `{ error, error_description }`."
       },
       "JsonValue": {
-        "description": "Any JSON value.",
         "oneOf": [
           {
             "type": "object",
@@ -17208,14 +17631,15 @@
           {
             "type": "null"
           }
-        ]
+        ],
+        "description": "Any JSON value."
       },
       "JsonObject": {
         "type": "object",
-        "description": "Arbitrary JSON object.",
         "additionalProperties": {
           "$ref": "#/components/schemas/JsonValue"
-        }
+        },
+        "description": "Arbitrary JSON object."
       }
     },
     "securitySchemes": {

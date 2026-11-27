@@ -28,6 +28,7 @@ type Operation = {
 
 type Document = {
   openapi: string;
+  info: { title: string; description: string; version: string };
   tags: Array<{ name: string; description?: string }>;
   paths: Record<string, Record<string, Operation>>;
   components: {
@@ -47,7 +48,16 @@ const env = parseEnv({
 });
 
 const app = createApp();
-const document = buildOpenApiDocument(app, env) as unknown as Document;
+const document = buildOpenApiDocument(
+  app,
+  env,
+  "en",
+) as unknown as Document;
+const documentZhHans = buildOpenApiDocument(
+  app,
+  env,
+  "zh-Hans",
+) as unknown as Document;
 
 /** Mirrors the generator's route normalization (`:id:action` suffixes kept). */
 const normalizeRoutePath = (routePath: string) =>
@@ -206,7 +216,7 @@ describe("OpenAPI document coverage", () => {
     expect([...documentedOperations()].sort()).toEqual(
       [...runtimeOperations()].sort(),
     );
-    expect(runtimeOperations().size).toBe(102);
+    expect(runtimeOperations().size).toBe(105);
     expect(document.openapi).toBe("3.1.0");
   });
 
@@ -569,7 +579,7 @@ describe("OpenAPI document coverage", () => {
 describe("OpenAPI delivery routes", () => {
   it("serves the generated document at /openapi.json and the Scalar viewer at /docs", async () => {
     const docsApp = createApp();
-    registerOpenApiRoutes(docsApp, document);
+    registerOpenApiRoutes(docsApp, document, documentZhHans);
     const jsonResponse = await docsApp.request("/openapi.json");
     expect(jsonResponse.status).toBe(200);
     const served = (await jsonResponse.json()) as Document;
@@ -577,11 +587,45 @@ describe("OpenAPI delivery routes", () => {
       Object.keys(document.paths).length,
     );
     expect(served.components.schemas).toHaveProperty("ErrorResponse");
+    expect(served.info.description).toBe(document.info.description);
+
+    const zhResponse = await docsApp.request("/openapi.zh-Hans.json");
+    expect(zhResponse.status).toBe(200);
+    const zhServed = (await zhResponse.json()) as Document;
+    expect(zhServed.info.description).toBe(documentZhHans.info.description);
+
     const docsResponse = await docsApp.request("/docs");
     expect(docsResponse.status).toBe(200);
     const html = await docsResponse.text();
-    expect(html).toContain("/openapi.json");
     expect(html).toContain("cdn.jsdelivr.net/npm/@scalar/api-reference");
+    // Chinese is the default and the page serves exactly one document.
+    expect(html).toContain('data-url="/openapi.zh-Hans.json"');
+    expect(html).not.toContain('data-url="/openapi.json"');
+    expect(html).toContain('href="/docs?lang=en"');
+    expect(html).toContain('href="/docs?lang=zh-Hans"');
+    expect(html).toContain('class="lang-link">English');
+    expect(html).toContain('class="lang-link active">中文');
+
+    const englishDocs = await docsApp.request("/docs?lang=en");
+    expect(englishDocs.status).toBe(200);
+    const englishHtml = await englishDocs.text();
+    expect(englishHtml).toContain('data-url="/openapi.json"');
+    expect(englishHtml).not.toContain(
+      'data-url="/openapi.zh-Hans.json"',
+    );
+    expect(englishHtml).toContain('class="lang-link active">English');
+    expect(englishHtml).toContain('class="lang-link">中文');
+
+    const zhDocs = await docsApp.request("/docs?lang=zh-Hans");
+    expect(zhDocs.status).toBe(200);
+    const zhHtml = await zhDocs.text();
+    expect(zhHtml).toContain('data-url="/openapi.zh-Hans.json"');
+    expect(zhHtml).toContain('class="lang-link active">中文');
+    // The page ships no inline JavaScript; only the external Scalar bundle.
+    const inlineScripts = [
+      ...zhHtml.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/gu),
+    ].map((match) => (match[1] ?? "").trim());
+    expect(inlineScripts.every((content) => content === "")).toBe(true);
   });
 });
 
@@ -633,15 +677,80 @@ describe("OpenAPI re-review fields", () => {
   });
 });
 
-describe("OpenAPI tag guides", () => {
-  it("describes every tag and embeds the OAuth / OIDC integration guide", () => {
-    expect(document.tags.length).toBeGreaterThan(0);
+describe("OpenAPI localized prose", () => {
+  const cjk = /[\u4e00-\u9fff]/u;
+
+  const descriptions = (doc: Document) => [
+    doc.info.description,
+    ...doc.tags.map((tag) => tag.description ?? ""),
+    ...Object.values(doc.components.schemas).map(
+      (schema) => String((schema as { description?: unknown }).description ?? ""),
+    ),
+    ...Object.values(doc.components.securitySchemes).map(
+      (schema) => String((schema as { description?: unknown }).description ?? ""),
+    ),
+  ];
+
+  it("keeps the English document English-only", () => {
+    expect(document.info.description.length).toBeGreaterThan(500);
+    expect(cjk.test(document.info.description)).toBe(false);
+    expect(document.info.description).not.toContain("## English");
     for (const tag of document.tags) {
-      expect(tag.name).toBeTruthy();
-      expect((tag.description ?? "").trim().length).toBeGreaterThan(20);
+      const description = tag.description ?? "";
+      expect(description.length, tag.name).toBeGreaterThan(100);
+      expect(cjk.test(description), tag.name).toBe(false);
+      expect(description, tag.name).not.toContain("## English");
+      expect(description, tag.name).not.toContain("## 中文");
     }
-    const oauth = document.tags.find((tag) => tag.name === "oauth");
-    expect(oauth?.description).toBeDefined();
+    for (const text of descriptions(document)) {
+      expect(cjk.test(text)).toBe(false);
+      expect(text).not.toContain("## English");
+    }
+  });
+
+  it("keeps the Chinese document Chinese-only prose without section markers", () => {
+    expect(cjk.test(documentZhHans.info.description)).toBe(true);
+    expect(documentZhHans.info.description).not.toContain("## English");
+    expect(documentZhHans.info.description).not.toContain("## 中文");
+    for (const tag of documentZhHans.tags) {
+      const description = tag.description ?? "";
+      expect(description.length, tag.name).toBeGreaterThan(100);
+      expect(cjk.test(description), tag.name).toBe(true);
+      expect(description).not.toContain("## English");
+      expect(description).not.toContain("## 中文");
+    }
+    for (const name of ["ErrorResponse", "OAuthError", "JsonValue", "JsonObject"]) {
+      const schema = documentZhHans.components.schemas[name] as {
+        description?: string;
+      };
+      expect(cjk.test(schema?.description ?? ""), name).toBe(true);
+    }
+    for (const name of ["accountBearer", "oauthBearer"]) {
+      const scheme = documentZhHans.components.securitySchemes[name] as {
+        description?: string;
+      };
+      expect(cjk.test(scheme?.description ?? ""), name).toBe(true);
+    }
+  });
+
+  it("keeps the same paths, operations and tags in both locales", () => {
+    expect(Object.keys(documentZhHans.paths).sort()).toEqual(
+      Object.keys(document.paths).sort(),
+    );
+    expect(documentZhHans.tags.map((tag) => tag.name)).toEqual(
+      document.tags.map((tag) => tag.name),
+    );
+    for (const [routePath, item] of Object.entries(document.paths)) {
+      expect(Object.keys(documentZhHans.paths[routePath] ?? {}).sort()).toEqual(
+        Object.keys(item).sort(),
+      );
+    }
+  });
+
+  it("embeds the OAuth / OIDC guide in each language", () => {
+    const english = document.tags.find((tag) => tag.name === "oauth")
+      ?.description;
+    expect(english).toBeTruthy();
     for (const keyword of [
       "Authorization Code",
       "PKCE",
@@ -651,9 +760,24 @@ describe("OpenAPI tag guides", () => {
       "device_code",
       "refresh_token",
       "backup.read.maimaid",
-    ]) {
-      expect(oauth!.description).toContain(keyword);
-    }
-    expect(oauth!.description!.length).toBeGreaterThan(2000);
+      "openid-configuration",
+    ])
+      expect(english).toContain(keyword);
+    expect(english!.length).toBeGreaterThan(4000);
+
+    const chinese = documentZhHans.tags.find((tag) => tag.name === "oauth")
+      ?.description;
+    expect(chinese).toBeTruthy();
+    for (const keyword of [
+      "授权码",
+      "刷新令牌",
+      "设备码",
+      "错误",
+      "openid-configuration",
+      "PKCE",
+      "client_secret",
+    ])
+      expect(chinese).toContain(keyword);
+    expect(chinese!.length).toBeGreaterThan(3000);
   });
 });

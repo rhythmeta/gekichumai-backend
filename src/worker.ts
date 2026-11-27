@@ -4,8 +4,9 @@ import { CommunityAliasService } from "./services/community-alias.service.js";
 import { BackupService } from "./services/backup.service.js";
 import { OAuthDeviceService } from "./services/oauth-device.service.js";
 import document from "../openapi.generated.json";
+import documentZhHans from "../openapi.generated.zh-Hans.json";
 const app = createApp();
-registerOpenApiRoutes(app, document);
+registerOpenApiRoutes(app, document, documentZhHans);
 export default {
   fetch: app.fetch,
   async scheduled(controller: ScheduledController, env: AppEnv["Bindings"]) {
