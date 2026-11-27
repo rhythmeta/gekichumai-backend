@@ -33,6 +33,26 @@ const schema = z.object({
   CHUNITHMD_STATIC_URL: z
     .url()
     .default("https://chunithmd-assets.rhythmeta.org"),
+  OAUTH_ISSUER: z
+    .string()
+    .default("https://api.rhythmeta.org/oauth/v1"),
+  OAUTH_ACCESS_TTL_SECONDS: z.coerce.number().int().positive().default(3600),
+  OAUTH_REFRESH_TTL_SECONDS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(2592000),
+  OAUTH_CODE_TTL_SECONDS: z.coerce.number().int().positive().default(600),
+  OAUTH_DEVICE_CODE_TTL_SECONDS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(600),
+  OAUTH_DEVICE_INTERVAL_SECONDS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(5),
 });
 export type Env = z.infer<typeof schema>;
 export const parseEnv = (input: unknown): Env => schema.parse(input);

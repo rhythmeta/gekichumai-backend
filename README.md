@@ -1,11 +1,13 @@
 # Rhythmeta backend
 
-Shared Rhythmeta accounts, game-scoped community aliases and manual cloud backups for maimaid and chunithmd. Runs on Cloudflare Workers, D1 and the dedicated public R2 bucket `gekichumai-backups`.
+Shared Rhythmeta accounts, game-scoped community aliases, manual cloud backups for maimaid and chunithmd, and the OAuth developer platform. Runs on Cloudflare Workers, D1 and the dedicated public R2 bucket `gekichumai-backups`.
 
 - `/auth/v1`: OPAQUE/legacy bcrypt login, email verification/reset, MFA/passkeys, refresh tokens and PKCE app handoff.
+- `/auth/v1/oauth/*`: developer application registry (0-5 redirect URIs; an empty list means device-code authorization only), administrator review queue, user authorization management (scopes and per-profile data restrictions) and latest-backup profile summaries.
+- `/oauth/v1`: OAuth 2.0 + OpenID Connect runtime — `authorize` (GET info / POST consent), `token` (authorization code with PKCE S256, rotating refresh tokens, and the RFC 8628 `urn:ietf:params:oauth:grant-type:device_code` grant), `device_authorization`/`device/verify`/`device/authorize` for callback-less CLI and bot apps, `userinfo`, and scope-gated `backup/{game}/latest` reads and merged writes. Device codes are shown as `XXXX-XXXX` user codes, polled with `authorization_pending`/`slow_down` backoff, and expire after `OAUTH_DEVICE_CODE_TTL_SECONDS`. Business-friendly views of the latest backup are available without touching protobuf: `backup/{game}/latest/summary`, `.../profiles/{profileId}`, `.../scores` (paginated, sortable), `.../play-records` (newest first) and `.../collections`; they share the `oauth.backup.read` limit of 300 requests per authorization per hour. Responses expose only whitelisted player data: backup `settings` and third-party identifiers (落雪 LXNS, 水鱼, SGWCMAID, SDGA links/credentials/IDs) are never returned or writable.
 - `/{maimaid,chunithmd}/v1/community`: aliases, voting and moderation.
 - `/{maimaid,chunithmd}/v1/backups`: signed uploads, checksum-verified commit, latest three snapshots and deletion.
-- `/health`, `/docs`, `/openapi.json`: service health and API documentation.
+- `/health`, `/docs`, `/openapi.json`: service health and API documentation. The OpenAPI 3.1 document is generated from the Hono route table, the TypeScript return types of each handler and the Zod schemas passed to `standardValidator`, so success responses, request bodies, query parameters, bearer security requirements and error envelopes stay aligned with the code. Regenerate it with `pnpm openapi:build`.
 - Legacy `/v1/*` returns HTTP 410. Profiles, scores, imports, collections and multiplayer no longer live in the backend.
 
 ## Development
@@ -42,8 +44,12 @@ python3 scripts/import-postgres-backup.py /private/maimaid.dump \
 
 The script fully reads the archive, selects only accounts/authentication credentials and community data, normalizes PostgreSQL representations, and rehearses all inserts in SQLite with integrity/foreign-key checks. The output contains credentials and is private/ignored. Never commit or upload it as a CI artifact.
 
-Apply `migrations/0001_rhythmeta.sql` to an empty D1 database, then import the generated `data.sql`. Compare `report.json` counts before assigning production routes. Old sessions are intentionally invalidated. Keep the PostgreSQL archive and the old service available for rollback until the cutover is accepted.
+Apply `migrations/0001_rhythmeta.sql`, `migrations/0002_oauth_apps.sql` and `migrations/0003_oauth_device_codes.sql` to an empty D1 database, then import the generated `data.sql`. Compare `report.json` counts before assigning production routes. Old sessions are intentionally invalidated. Keep the PostgreSQL archive and the old service available for rollback until the cutover is accepted.
 
 ## Snapshot contract
 
 `protocol/backup.proto` is the portable wire contract. Clients gzip the protobuf, authenticate requests for signed upload URLs, and supply SHA-256 plus compressed/uncompressed sizes. Limits are 64 MiB compressed and 512 MiB uncompressed. Clients validate format/game/references, retain a durable local rollback, and replace personal data as one user operation. Static catalog assets and credentials are excluded.
+
+`src/lib/backup-codec.ts` is a dependency-free proto3/gzip codec used by the OAuth runtime: reads are capped at 16 MiB after decompression and writes re-encode the merged snapshot into a new ready backup (`OAuth: <app name>`), keeping the newest three per user and game. Snapshots written this way always include baseline-only data (for example binary avatars and scores of profiles outside the authorization's restrictions) because the merge starts from the latest stored snapshot.
+
+Unknown protobuf fields are preserved verbatim (field number, wire type and raw bytes) and re-emitted in field order, so client-only data such as maimaid's `sgwcmaid_binding` (Profile field 18) survives a decode → merge → encode cycle even though the backend never exposes it. `src/lib/backup-projection.ts` is the single place that builds the public snapshot: profile fields are restricted to `id`, `name`, `server`, `active`, `createdAt`, `playerRating`, `plate`, `b35Count`, `b15Count`, `b35RecLimit`, `b15RecLimit`, `title`, and `settings` is always `[]`. Write requests containing `settings` fail with 400 `settings_not_writable`; profile private fields are ignored and come from the baseline.

@@ -11,21 +11,21 @@ import {
 } from "../../http/validation.js";
 import type { AppEnv } from "../../types/hono.js";
 
-const createCandidateSchema = z.object({
+export const createCandidateSchema = z.object({
   songIdentifier: z.string().min(1),
   aliasText: z.string().min(1).max(64),
   status: z.enum(["voting", "approved"]).default("approved"),
 });
 
-const setStatusSchema = z.object({
+export const setStatusSchema = z.object({
   status: z.enum(["voting", "approved", "rejected"]),
 });
 
-const voteWindowSchema = z.object({
+export const voteWindowSchema = z.object({
   voteCloseAt: z.iso.datetime(),
 });
 
-const listUsersQuerySchema = z.object({
+export const listUsersQuerySchema = z.object({
   limit: z
     .string()
     .optional()
@@ -53,18 +53,18 @@ const opaquePayloadSchema = z
     "Opaque payload is invalid.",
   );
 
-const startCreateUserSchema = z.object({
+export const startCreateUserSchema = z.object({
   email: z.email(),
   registrationRequest: opaquePayloadSchema,
 });
 
-const finishCreateUserSchema = z.object({
+export const finishCreateUserSchema = z.object({
   email: z.email(),
   registrationRecord: opaquePayloadSchema,
   passwordFingerprint: opaquePayloadSchema,
 });
 
-const listCandidatesQuerySchema = z.object({
+export const listCandidatesQuerySchema = z.object({
   status: z.string().optional(),
   search: z.string().optional(),
   sort: z.string().optional(),

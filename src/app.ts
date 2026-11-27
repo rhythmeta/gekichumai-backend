@@ -15,11 +15,17 @@ import { CommunityAliasService } from "./services/community-alias.service.js";
 import { AdminUserService } from "./services/admin-user.service.js";
 import { StorageService } from "./services/storage.service.js";
 import { BackupService } from "./services/backup.service.js";
+import { OAuthAppService } from "./services/oauth-app.service.js";
+import { OAuthTokenService } from "./services/oauth-token.service.js";
+import { OAuthAuthorizationService } from "./services/oauth-authorization.service.js";
+import { OAuthDeviceService } from "./services/oauth-device.service.js";
 import { healthRoute } from "./routes/health.route.js";
 import { authV1Route } from "./routes/v1/auth.route.js";
 import { communityV1Route } from "./routes/v1/community.route.js";
 import { adminV1Route, accountAdminRoute } from "./routes/v1/admin.route.js";
 import { backupRoute } from "./routes/v1/backups.route.js";
+import { oauthAccountV1Route } from "./routes/v1/oauth.route.js";
+import { oauthRuntimeRoute } from "./routes/oauth.route.js";
 import { isAppError } from "./lib/errors.js";
 
 /**
@@ -57,22 +63,51 @@ export function services(bindings: AppEnv["Bindings"], game: Game = "maimaid") {
       return new StorageService(get(TOKENS.Env), bindings.BACKUP_BUCKET);
     if (key === BackupService)
       return new BackupService(get(TOKENS.Database), get(StorageService));
+    if (key === OAuthAppService)
+      return new OAuthAppService(get(TOKENS.Database));
+    if (key === OAuthTokenService)
+      return new OAuthTokenService(get(TOKENS.Database), get(TOKENS.Env));
+    if (key === OAuthAuthorizationService)
+      return new OAuthAuthorizationService(
+        get(TOKENS.Database),
+        get(TOKENS.Env),
+        get(StorageService),
+        get(OAuthAppService),
+        get(OAuthTokenService),
+      );
+    if (key === OAuthDeviceService)
+      return new OAuthDeviceService(
+        get(TOKENS.Database),
+        get(TOKENS.Env),
+        get(OAuthTokenService),
+        get(OAuthAppService),
+        get(OAuthAuthorizationService),
+      );
     throw new Error("Unknown service");
   };
   return get;
 }
 export const createApp = () => {
   const app = new Hono<AppEnv>();
-  app.use(
-    "*",
-    bodyLimit({
-      maxSize: 64 * 1024,
-      onError: (c) =>
-        c.json(
-          { code: "payload_too_large", message: "Request is too large." },
-          413,
-        ),
-    }),
+  const bodyLimitError = (c: Context<AppEnv>) =>
+    c.json(
+      { code: "payload_too_large", message: "Request is too large." },
+      413,
+    );
+  const defaultBodyLimit = bodyLimit({
+    maxSize: 64 * 1024,
+    onError: bodyLimitError,
+  });
+  // OAuth backup uploads stream merged snapshots, so they get their own limit;
+  // every other route keeps the strict 64 KiB cap.
+  const backupBodyLimit = bodyLimit({
+    maxSize: 32 * 1024 * 1024,
+    onError: bodyLimitError,
+  });
+  app.use("*", (c, next) =>
+    c.req.path.startsWith("/oauth/v1/backup/")
+      ? backupBodyLimit(c, next)
+      : defaultBodyLimit(c, next),
   );
   app.use("*", async (c, next) => {
     c.header("Cache-Control", "no-store");
@@ -86,13 +121,29 @@ export const createApp = () => {
   app.use(
     "*",
     cors({
-      origin: (origin, c) => {
-        const env = (c as Context<AppEnv>).var.resolve<Env>(TOKENS.Env);
-        return env.CORS_ALLOWED_ORIGINS.split(",")
-          .map((x) => x.trim())
-          .includes(origin)
-          ? origin
-          : null;
+      origin: async (origin, c) => {
+        const context = c as Context<AppEnv>;
+        try {
+          const env = context.var.resolve<Env>(TOKENS.Env);
+          if (
+            env.CORS_ALLOWED_ORIGINS.split(",")
+              .map((value) => value.trim())
+              .includes(origin)
+          )
+            return origin;
+        } catch {
+          return null;
+        }
+        if (!context.req.path.startsWith("/oauth/")) return null;
+        // Third-party browser apps call /oauth/* from their own approved origin.
+        try {
+          const approved = await context.var
+            .resolve(OAuthAppService)
+            .isApprovedRedirectOrigin(origin);
+          return approved ? origin : null;
+        } catch {
+          return null;
+        }
       },
       allowHeaders: [
         "Content-Type",
@@ -100,12 +151,15 @@ export const createApp = () => {
         "X-Maimaid-Client",
         "X-Rhythmeta-Client",
       ],
-      allowMethods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+      allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+      exposeHeaders: ["WWW-Authenticate"],
     }),
   );
   app.route("/health", healthRoute);
   app.route("/auth/v1", authV1Route);
   app.route("/auth/v1", accountAdminRoute);
+  app.route("/auth/v1", oauthAccountV1Route);
+  app.route("/oauth/v1", oauthRuntimeRoute);
   for (const game of ["maimaid", "chunithmd"] as const) {
     app.route(`/${game}/v1/community`, communityV1Route);
     app.route(`/${game}/v1`, adminV1Route);

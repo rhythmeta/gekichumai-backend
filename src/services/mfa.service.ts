@@ -34,6 +34,13 @@ type PasskeyPayload = {
   allowIds?: string[];
 };
 
+type WebAuthnRegistrationOptions = Awaited<
+  ReturnType<typeof generateRegistrationOptions>
+>;
+type WebAuthnAuthenticationOptions = Awaited<
+  ReturnType<typeof generateAuthenticationOptions>
+>;
+
 @injectable()
 export class MfaService {
   constructor(
@@ -150,14 +157,17 @@ export class MfaService {
     ]);
     return { disabled: true };
   }
-  async getBackupCodeStatus(userId: string) {
-    return this.db.get<{
+  async getBackupCodeStatus(userId: string): Promise<{
+    activeCount: number;
+    latestGeneratedAt: string | null;
+  }> {
+    return (await this.db.get<{
       activeCount: number;
       latestGeneratedAt: string | null;
     }>(
       "SELECT COUNT(*) AS activeCount,MAX(createdAt) AS latestGeneratedAt FROM user_mfa_backup_codes WHERE userId=? AND consumedAt IS NULL",
       userId,
-    );
+    ))!;
   }
   async regenerateBackupCodes(userId: string) {
     if (!(await this.status(userId)).totpEnabled)
@@ -263,7 +273,9 @@ export class MfaService {
       ).map((row) => this.summary(row)),
     };
   }
-  async startPasskeyRegistration(user: User): Promise<Record<string, unknown>> {
+  async startPasskeyRegistration(
+    user: User,
+  ): Promise<WebAuthnRegistrationOptions> {
     const credentials = await this.db.all<Passkey>(
       "SELECT * FROM user_passkey_credentials WHERE userId=? AND rpId=?",
       user.id,
@@ -286,7 +298,7 @@ export class MfaService {
       rpId: this.env.WEBAUTHN_RP_ID,
       origin: this.env.WEBAUTHN_ORIGIN,
     });
-    return options as unknown as Record<string, unknown>;
+    return options;
   }
   async finishPasskeyRegistration(userId: string, response: unknown) {
     const row = await this.db.get<{ id: string; payload: string }>(
@@ -366,7 +378,9 @@ export class MfaService {
         ).meta.changes > 0,
     };
   }
-  async startPasskeyLogin(token: string): Promise<Record<string, unknown>> {
+  async startPasskeyLogin(
+    token: string,
+  ): Promise<WebAuthnAuthenticationOptions> {
     const challenge = await this.auth.getChallenge(token, "mfa");
     const payload = JSON.parse(challenge.payload) as PasskeyPayload;
     const credentials = await this.db.all<Passkey>(
@@ -394,9 +408,12 @@ export class MfaService {
       }),
       challenge.id,
     );
-    return options as unknown as Record<string, unknown>;
+    return options;
   }
-  async startDirectPasskeyLogin(channel: "web" | "app") {
+  async startDirectPasskeyLogin(channel: "web" | "app"): Promise<{
+    challengeToken: string;
+    options: WebAuthnAuthenticationOptions;
+  }> {
     const options = await generateAuthenticationOptions({
       rpID: this.env.WEBAUTHN_RP_ID,
       userVerification: "required",
@@ -413,7 +430,7 @@ export class MfaService {
     );
     return {
       challengeToken,
-      options: options as unknown as Record<string, unknown>,
+      options,
     };
   }
   async verifyPasskeyLogin(token: string, response: unknown) {

@@ -11,21 +11,21 @@ import {
 import type { AppEnv } from "../../types/hono.js";
 import { RateLimitService } from "../../services/rate-limit.service.js";
 
-const submitSchema = z.object({
+export const submitSchema = z.object({
   songIdentifier: z.string().min(1),
   aliasText: z.string().min(1).max(64),
   deviceLocalDate: z.string().default(new Date().toISOString().slice(0, 10)),
   tzOffsetMinutes: z.number().int().default(0),
 });
 
-const voteSchema = z.object({
+export const voteSchema = z.object({
   vote: z
     .number()
     .int()
     .refine((value) => value === -1 || value === 1),
 });
 
-const votingBoardQuerySchema = z.object({
+export const votingBoardQuerySchema = z.object({
   limit: z
     .string()
     .optional()
@@ -44,7 +44,7 @@ const votingBoardQuerySchema = z.object({
     }),
 });
 
-const myCandidatesQuerySchema = z.object({
+export const myCandidatesQuerySchema = z.object({
   songIdentifier: z.string().optional(),
   limit: z
     .string()
@@ -56,11 +56,11 @@ const myCandidatesQuerySchema = z.object({
     }),
 });
 
-const dailyCountQuerySchema = z.object({
+export const dailyCountQuerySchema = z.object({
   localDate: z.string().default(new Date().toISOString().slice(0, 10)),
 });
 
-const approvedSyncQuerySchema = z.object({
+export const approvedSyncQuerySchema = z.object({
   since: z
     .string()
     .optional()

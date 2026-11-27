@@ -1,8 +1,7 @@
 import "reflect-metadata";
 import { beforeAll, afterAll, beforeEach, describe, it, expect } from "vitest";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
-import { readFile } from "node:fs/promises";
-import { Database, type User } from "../src/db/database.js";
+import { Database } from "../src/db/database.js";
 import { AuthService } from "../src/services/auth.service.js";
 import { JwtService } from "../src/services/jwt.service.js";
 import { CommunityAliasService } from "../src/services/community-alias.service.js";
@@ -11,6 +10,7 @@ import { StorageService } from "../src/services/storage.service.js";
 import { parseEnv } from "../src/env.js";
 import { hash } from "bcryptjs";
 import * as opaque from "@serenity-kit/opaque";
+import { applyMigrations } from "./support/d1.js";
 let mf: Miniflare, db: Database, auth: AuthService, bucket: R2Bucket;
 const env = parseEnv({
   JWT_ACCESS_SECRET: "testing-only-secret-with-at-least-32-bytes",
@@ -34,15 +34,7 @@ beforeAll(async () => {
   );
   db = new Database((await mf.getD1Database("DB")) as unknown as D1Database);
   bucket = (await mf.getR2Bucket("BACKUP_BUCKET")) as unknown as R2Bucket;
-  const sql = await readFile(
-    new URL("../migrations/0001_rhythmeta.sql", import.meta.url),
-    "utf8",
-  );
-  for (const statement of sql
-    .split(";")
-    .map((s) => s.trim())
-    .filter(Boolean))
-    await db.run(statement);
+  await applyMigrations(db);
   await opaque.ready;
   env.OPAQUE_SERVER_SETUP = opaque.server.createSetup();
   auth = new AuthService(db, new JwtService(env), env);
@@ -52,6 +44,10 @@ afterAll(async () => {
 });
 beforeEach(async () => {
   for (const table of [
+    "oauth_refresh_tokens",
+    "oauth_authorization_codes",
+    "oauth_authorizations",
+    "oauth_apps",
     "backups",
     "community_alias_votes",
     "community_alias_candidates",

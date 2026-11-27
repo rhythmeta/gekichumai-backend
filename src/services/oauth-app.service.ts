@@ -1,0 +1,434 @@
+import { Database, nowISO } from "../db/database.js";
+import { randomToken } from "../lib/crypto.js";
+import { AppError } from "../lib/errors.js";
+import {
+	normalizeScopes,
+	type OAuthScope,
+} from "../lib/oauth-scopes.js";
+
+export const MAX_APPS_PER_DEVELOPER = 5;
+export const MAX_REDIRECT_URIS = 5;
+
+export type OAuthAppStatus = "pending" | "approved" | "rejected";
+
+export type OAuthAppRow = {
+	id: string;
+	developerId: string;
+	clientId: string;
+	clientSecret: string;
+	name: string;
+	description: string;
+	websiteUrl: string | null;
+	iconDataUrl: string | null;
+	redirectUris: string;
+	scopes: string;
+	status: OAuthAppStatus;
+	reviewNote: string | null;
+	reviewedBy: string | null;
+	reviewedAt: string | null;
+	createdAt: string;
+	updatedAt: string;
+};
+
+export type OAuthApp = {
+	id: string;
+	clientId: string;
+	clientSecret: string;
+	name: string;
+	description: string;
+	websiteUrl: string | null;
+	iconDataUrl: string | null;
+	redirectUris: string[];
+	scopes: OAuthScope[];
+	status: OAuthAppStatus;
+	reviewNote: string | null;
+	reviewedAt: string | null;
+	createdAt: string;
+	updatedAt: string;
+};
+
+export type OAuthAdminReviewApp = Omit<OAuthApp, "clientSecret"> & {
+	developer: { id: string; handle: string; email: string };
+	reviewedByHandle: string | null;
+};
+
+export type OAuthPublicApp = {
+	id: string;
+	clientId: string;
+	name: string;
+	description: string;
+	websiteUrl: string | null;
+	iconDataUrl: string | null;
+	developerHandle: string;
+};
+
+export type OAuthAppInput = {
+	name: string;
+	description: string;
+	websiteUrl: string | null;
+	iconDataUrl: string | null;
+	redirectUris: string[];
+	scopes: string[];
+};
+
+type AdminAppRow = OAuthAppRow & {
+	developerEmail: string;
+	developerUsername: string;
+	developerUsernameDiscriminator: string;
+	reviewerUsername: string | null;
+	reviewerUsernameDiscriminator: string | null;
+};
+
+export const parseStringArray = (raw: string | null | undefined): string[] => {
+	if (!raw) return [];
+	try {
+		const parsed: unknown = JSON.parse(raw);
+		return Array.isArray(parsed)
+			? parsed.filter((item): item is string => typeof item === "string")
+			: [];
+	} catch {
+		return [];
+	}
+};
+
+const sameStrings = (a: readonly string[], b: readonly string[]): boolean =>
+	a.length === b.length && a.every((value, index) => value === b[index]);
+
+const dedupe = (values: readonly string[]): string[] => [
+	...new Set(values),
+];
+
+const normalizeWebUrl = (value: string | null | undefined): string | null => {
+	const trimmed = value?.trim();
+	return trimmed ? trimmed : null;
+};
+
+export const buildHandle = (
+	username: string,
+	discriminator: string,
+): string => `${username}#${discriminator}`;
+
+const serializeApp = (row: OAuthAppRow): OAuthApp => ({
+	id: row.id,
+	clientId: row.clientId,
+	clientSecret: row.clientSecret,
+	name: row.name,
+	description: row.description,
+	websiteUrl: row.websiteUrl,
+	iconDataUrl: row.iconDataUrl,
+	redirectUris: parseStringArray(row.redirectUris),
+	scopes: normalizeScopes(parseStringArray(row.scopes)),
+	status: row.status,
+	reviewNote: row.reviewNote,
+	reviewedAt: row.reviewedAt,
+	createdAt: row.createdAt,
+	updatedAt: row.updatedAt,
+});
+
+const serializeAdminApp = (row: AdminAppRow): OAuthAdminReviewApp => ({
+	// Deliberately omits clientSecret: only the owning developer sees it.
+	id: row.id,
+	clientId: row.clientId,
+	name: row.name,
+	description: row.description,
+	websiteUrl: row.websiteUrl,
+	iconDataUrl: row.iconDataUrl,
+	redirectUris: parseStringArray(row.redirectUris),
+	scopes: normalizeScopes(parseStringArray(row.scopes)),
+	status: row.status,
+	reviewNote: row.reviewNote,
+	reviewedAt: row.reviewedAt,
+	createdAt: row.createdAt,
+	updatedAt: row.updatedAt,
+	developer: {
+		id: row.developerId,
+		handle: buildHandle(
+			row.developerUsername,
+			row.developerUsernameDiscriminator,
+		),
+		email: row.developerEmail,
+	},
+	reviewedByHandle:
+		row.reviewerUsername && row.reviewerUsernameDiscriminator
+			? buildHandle(
+					row.reviewerUsername,
+					row.reviewerUsernameDiscriminator,
+				)
+			: null,
+});
+
+type AppWithDeveloperRow = OAuthAppRow & {
+	developerUsername: string;
+	developerUsernameDiscriminator: string;
+};
+
+const APP_WITH_DEVELOPER_SELECT = `SELECT app.*,
+	u.username AS developerUsername,
+	u.usernameDiscriminator AS developerUsernameDiscriminator
+	FROM oauth_apps app
+	JOIN users u ON u.id = app.developerId`;
+
+const ADMIN_APP_SELECT = `SELECT app.*,
+	u.email AS developerEmail,
+	u.username AS developerUsername,
+	u.usernameDiscriminator AS developerUsernameDiscriminator,
+	r.username AS reviewerUsername,
+	r.usernameDiscriminator AS reviewerUsernameDiscriminator
+	FROM oauth_apps app
+	JOIN users u ON u.id = app.developerId
+	LEFT JOIN users r ON r.id = app.reviewedBy`;
+
+const normalizeInputScopes = (scopes: readonly string[]): OAuthScope[] => {
+	const normalized = normalizeScopes(scopes);
+	if (normalized.length === 0)
+		throw new AppError(
+			400,
+			"invalid_scope",
+			"At least one scope must be granted.",
+		);
+	return normalized;
+};
+
+export class OAuthAppService {
+	constructor(private readonly db: Database) {}
+
+	async listOwned(developerId: string): Promise<{ apps: OAuthApp[] }> {
+		const rows = await this.db.all<OAuthAppRow>(
+			"SELECT * FROM oauth_apps WHERE developerId=? ORDER BY createdAt DESC, id DESC",
+			developerId,
+		);
+		return { apps: rows.map(serializeApp) };
+	}
+
+	async create(developerId: string, input: OAuthAppInput): Promise<OAuthApp> {
+		const count = await this.db.get<{ n: number }>(
+			"SELECT COUNT(*) AS n FROM oauth_apps WHERE developerId=?",
+			developerId,
+		);
+		if ((count?.n ?? 0) >= MAX_APPS_PER_DEVELOPER)
+			throw new AppError(
+				429,
+				"app_limit",
+				`Each developer can register at most ${MAX_APPS_PER_DEVELOPER} applications.`,
+			);
+		const scopes = normalizeInputScopes(input.scopes);
+		const now = nowISO();
+		const row: OAuthAppRow = {
+			id: crypto.randomUUID(),
+			developerId,
+			clientId: `rhy_${randomToken(16)}`,
+			clientSecret: `rhys_${randomToken(32)}`,
+			name: input.name,
+			description: input.description,
+			websiteUrl: normalizeWebUrl(input.websiteUrl),
+			iconDataUrl: input.iconDataUrl,
+			redirectUris: JSON.stringify(dedupe(input.redirectUris)),
+			scopes: JSON.stringify(scopes),
+			status: "pending",
+			reviewNote: null,
+			reviewedBy: null,
+			reviewedAt: null,
+			createdAt: now,
+			updatedAt: now,
+		};
+		await this.db.run(
+			`INSERT INTO oauth_apps(id,developerId,clientId,clientSecret,name,description,websiteUrl,iconDataUrl,redirectUris,scopes,status,reviewNote,reviewedBy,reviewedAt,createdAt,updatedAt)
+			VALUES(?,?,?,?,?,?,?,?,?,?,'pending',NULL,NULL,NULL,?,?)`,
+			row.id,
+			row.developerId,
+			row.clientId,
+			row.clientSecret,
+			row.name,
+			row.description,
+			row.websiteUrl,
+			row.iconDataUrl,
+			row.redirectUris,
+			row.scopes,
+			row.createdAt,
+			row.updatedAt,
+		);
+		return serializeApp(row);
+	}
+
+	private async owned(developerId: string, appId: string): Promise<OAuthAppRow> {
+		const row = await this.db.get<OAuthAppRow>(
+			"SELECT * FROM oauth_apps WHERE id=? AND developerId=?",
+			appId,
+			developerId,
+		);
+		if (!row)
+			throw new AppError(404, "app_not_found", "Application not found.");
+		return row;
+	}
+
+	async update(
+		developerId: string,
+		appId: string,
+		input: OAuthAppInput,
+	): Promise<OAuthApp> {
+		const row = await this.owned(developerId, appId);
+		const scopes = normalizeInputScopes(input.scopes);
+		const redirectUris = dedupe(input.redirectUris);
+		const sensitiveChanged =
+			!sameStrings(parseStringArray(row.redirectUris), redirectUris) ||
+			!sameStrings(parseStringArray(row.scopes), scopes);
+		const requiresReview = row.status !== "approved" || sensitiveChanged;
+		const nextStatus: OAuthAppStatus = requiresReview ? "pending" : "approved";
+		const now = nowISO();
+		await this.db.run(
+			`UPDATE oauth_apps SET name=?,description=?,websiteUrl=?,iconDataUrl=?,redirectUris=?,scopes=?,status=?,
+			reviewNote=CASE WHEN ? THEN NULL ELSE reviewNote END,
+			reviewedBy=CASE WHEN ? THEN NULL ELSE reviewedBy END,
+			reviewedAt=CASE WHEN ? THEN NULL ELSE reviewedAt END,
+			updatedAt=? WHERE id=? AND developerId=?`,
+			input.name,
+			input.description,
+			normalizeWebUrl(input.websiteUrl),
+			input.iconDataUrl,
+			JSON.stringify(redirectUris),
+			JSON.stringify(scopes),
+			nextStatus,
+			requiresReview ? 1 : 0,
+			requiresReview ? 1 : 0,
+			requiresReview ? 1 : 0,
+			now,
+			appId,
+			developerId,
+		);
+		return serializeApp(await this.owned(developerId, appId));
+	}
+
+	async remove(
+		developerId: string,
+		appId: string,
+	): Promise<{ deleted: true }> {
+		await this.owned(developerId, appId);
+		await this.db.run(
+			"DELETE FROM oauth_apps WHERE id=? AND developerId=?",
+			appId,
+			developerId,
+		);
+		return { deleted: true };
+	}
+
+	async listPending(): Promise<{ apps: OAuthAdminReviewApp[] }> {
+		const rows = await this.db.all<AdminAppRow>(
+			`${ADMIN_APP_SELECT} WHERE app.status='pending' ORDER BY app.createdAt ASC, app.id ASC`,
+		);
+		return { apps: rows.map(serializeAdminApp) };
+	}
+
+	async listHistory(): Promise<{ apps: OAuthAdminReviewApp[] }> {
+		const rows = await this.db.all<AdminAppRow>(
+			`${ADMIN_APP_SELECT} WHERE app.status IN ('approved','rejected') AND app.reviewedAt IS NOT NULL ORDER BY app.reviewedAt DESC, app.id DESC LIMIT 20`,
+		);
+		return { apps: rows.map(serializeAdminApp) };
+	}
+
+	async review(
+		adminId: string,
+		appId: string,
+		decision: "approve" | "reject",
+		note: string | null,
+	): Promise<OAuthAdminReviewApp> {
+		const status: OAuthAppStatus =
+			decision === "approve" ? "approved" : "rejected";
+		const reviewNote = note?.trim() ? note.trim() : null;
+		const now = nowISO();
+		const result = await this.db.run(
+			"UPDATE oauth_apps SET status=?,reviewNote=?,reviewedBy=?,reviewedAt=?,updatedAt=? WHERE id=? AND status='pending'",
+			status,
+			reviewNote,
+			adminId,
+			now,
+			now,
+			appId,
+		);
+		if (!result.meta.changes)
+			throw new AppError(
+				400,
+				"invalid_review_state",
+				"Only applications awaiting review can be reviewed.",
+			);
+		const row = await this.db.get<AdminAppRow>(
+			`${ADMIN_APP_SELECT} WHERE app.id=?`,
+			appId,
+		);
+		if (!row)
+			throw new AppError(404, "app_not_found", "Application not found.");
+		return serializeAdminApp(row);
+	}
+
+	async findByClientId(clientId: string): Promise<OAuthAppRow | null> {
+		return this.db.get<OAuthAppRow>(
+			"SELECT * FROM oauth_apps WHERE clientId=?",
+			clientId,
+		);
+	}
+
+	async requireApprovedByClientId(clientId: string): Promise<OAuthAppRow> {
+		const row = await this.findByClientId(clientId);
+		if (!row)
+			throw new AppError(404, "app_not_found", "Application not found.");
+		if (row.status !== "approved")
+			throw new AppError(
+				400,
+				"app_not_available",
+				"Application is not approved.",
+			);
+		return row;
+	}
+
+	async findByClientIdWithDeveloper(
+		clientId: string,
+	): Promise<{ app: OAuthAppRow; developerHandle: string } | null> {
+		return this.findWithDeveloper("app.clientId", clientId);
+	}
+
+	async findByIdWithDeveloper(
+		appId: string,
+	): Promise<{ app: OAuthAppRow; developerHandle: string } | null> {
+		return this.findWithDeveloper("app.id", appId);
+	}
+
+	private async findWithDeveloper(
+		column: "app.id" | "app.clientId",
+		value: string,
+	): Promise<{ app: OAuthAppRow; developerHandle: string } | null> {
+		const row = await this.db.get<AppWithDeveloperRow>(
+			`${APP_WITH_DEVELOPER_SELECT} WHERE ${column}=?`,
+			value,
+		);
+		if (!row) return null;
+		return {
+			app: row,
+			developerHandle: buildHandle(
+				row.developerUsername,
+				row.developerUsernameDiscriminator,
+			),
+		};
+	}
+
+	/** CORS helper: is this browser origin registered by an approved app? */
+	async isApprovedRedirectOrigin(origin: string): Promise<boolean> {
+		const rows = await this.db.all<{ redirectUris: string }>(
+			"SELECT redirectUris FROM oauth_apps WHERE status='approved'",
+		);
+		for (const row of rows)
+			for (const uri of parseStringArray(row.redirectUris))
+				if (uriOrigin(uri) === origin) return true;
+		return false;
+	}
+}
+
+/** Only http(s) origins ever appear in a browser `Origin` header. */
+export const uriOrigin = (uri: string): string | null => {
+	try {
+		const url = new URL(uri);
+		return url.protocol === "http:" || url.protocol === "https:"
+			? url.origin
+			: null;
+	} catch {
+		return null;
+	}
+};

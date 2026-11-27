@@ -17,6 +17,39 @@ type Candidate = {
   createdAt: string;
   updatedAt: string;
 };
+/** Candidate row shape returned by `detailSelect` queries. */
+export type CommunityCandidateDetail = Candidate & {
+  candidateId: string;
+  submitterHandle: string;
+  supportCount: number;
+  opposeCount: number;
+  voteOpenAt: string | null;
+  approvedAt: string | null;
+  rejectedAt: string | null;
+  submittedLocalDate: string;
+  submittedTzOffsetMin: number;
+  myVote?: number | null;
+};
+export type AdminCandidateRow = CommunityCandidateDetail & {
+  totalCount: number;
+};
+export type ApprovedCommunityAlias = {
+  candidateId: string;
+  songIdentifier: string;
+  aliasText: string;
+  status: string;
+  updatedAt: string;
+  approvedAt: string;
+};
+export type AdminDashboardStats = {
+  totalCount: number;
+  votingCount: number;
+  approvedCount: number;
+  rejectedCount: number;
+  expiredVotingCount: number;
+  closingSoonCount: number;
+  todaySubmissions: number;
+};
 const indexCache = new Map<
   string,
   { until: number; songs: Record<string, string[]> }
@@ -169,9 +202,13 @@ export class CommunityAliasService {
       throw new AppError(404, "candidate_not_found", "Candidate not found.");
     return row;
   }
-  async fetchVotingBoard(userId: string | null, limit: number, offset: number) {
+  async fetchVotingBoard(
+    userId: string | null,
+    limit: number,
+    offset: number,
+  ): Promise<CommunityCandidateDetail[]> {
     const now = nowISO();
-    return this.db.all(
+    return this.db.all<CommunityCandidateDetail>(
       `${detailSelect.replace(" FROM community_alias_candidates c", `,(SELECT vote FROM community_alias_votes WHERE candidateId=c.id AND voterId=?) AS myVote FROM community_alias_candidates c`)} WHERE c.game=? AND c.status='voting' AND (c.voteOpenAt IS NULL OR c.voteOpenAt<=?) AND (c.voteCloseAt IS NULL OR c.voteCloseAt>?) ORDER BY c.voteCloseAt,c.createdAt DESC LIMIT ? OFFSET ?`,
       userId,
       this.game,
@@ -181,8 +218,12 @@ export class CommunityAliasService {
       offset,
     );
   }
-  async fetchMyCandidates(userId: string, limit: number, song?: string) {
-    return this.db.all(
+  async fetchMyCandidates(
+    userId: string,
+    limit: number,
+    song?: string,
+  ): Promise<CommunityCandidateDetail[]> {
+    return this.db.all<CommunityCandidateDetail>(
       `${detailSelect} WHERE c.game=? AND c.submitterId=? AND (? IS NULL OR c.songIdentifier=?) ORDER BY c.createdAt DESC LIMIT ?`,
       this.game,
       userId,
@@ -252,8 +293,11 @@ export class CommunityAliasService {
       ...counts,
     };
   }
-  async approvedSync(_since: Date | null, _limit: number) {
-    return this.db.all(
+  async approvedSync(
+    _since: Date | null,
+    _limit: number,
+  ): Promise<ApprovedCommunityAlias[]> {
+    return this.db.all<ApprovedCommunityAlias>(
       `SELECT id AS candidateId,songIdentifier,aliasText,status,updatedAt,createdAt AS approvedAt FROM aliases WHERE game=? AND source='community' ORDER BY updatedAt,id`,
       this.game,
     );
@@ -293,15 +337,15 @@ export class CommunityAliasService {
       this.game,
     );
   }
-  async adminDashboardStats() {
-    return this.db.get(
+  async adminDashboardStats(): Promise<AdminDashboardStats> {
+    return (await this.db.get<AdminDashboardStats>(
       `SELECT COUNT(*) AS totalCount,COUNT(CASE WHEN status='voting' THEN 1 END) AS votingCount,COUNT(CASE WHEN status='approved' THEN 1 END) AS approvedCount,COUNT(CASE WHEN status='rejected' THEN 1 END) AS rejectedCount,COUNT(CASE WHEN status='voting' AND voteCloseAt<=? THEN 1 END) AS expiredVotingCount,COUNT(CASE WHEN status='voting' AND voteCloseAt>? AND voteCloseAt<=? THEN 1 END) AS closingSoonCount,COUNT(CASE WHEN submittedLocalDate=? THEN 1 END) AS todaySubmissions FROM community_alias_candidates WHERE game=?`,
       nowISO(),
       nowISO(),
       new Date(Date.now() + 86400_000).toISOString(),
       today(),
       this.game,
-    );
+    ))!;
   }
   async adminListCandidates(input: {
     status?: string | null;
@@ -309,7 +353,7 @@ export class CommunityAliasService {
     sort?: string | null;
     limit: number;
     offset: number;
-  }) {
+  }): Promise<AdminCandidateRow[]> {
     const sorts: Record<string, string> = {
       deadline_asc: "c.voteCloseAt ASC",
       created_desc: "c.createdAt DESC",
@@ -325,7 +369,7 @@ export class CommunityAliasService {
       `SELECT COUNT(*) AS totalCount FROM community_alias_candidates c WHERE ${filter}`,
       ...values,
     );
-    const rows = await this.db.all<Record<string, unknown>>(
+    const rows = await this.db.all<CommunityCandidateDetail>(
       `${detailSelect} WHERE ${filter} ORDER BY ${sorts[input.sort ?? "updated_desc"] ?? sorts.updated_desc} LIMIT ? OFFSET ?`,
       ...values,
       input.limit,

@@ -204,6 +204,23 @@ export class StorageService {
         "Backup checksum does not match.",
       );
   }
+  /** Reads an object into memory; OAuth backup endpoints intentionally buffer. */
+  async getBytes(key: string): Promise<Uint8Array | null> {
+    const object = await this.bucket.get(key);
+    if (!object) return null;
+    return new Uint8Array(await object.arrayBuffer());
+  }
+
+  async putBytes(key: string, bytes: Uint8Array, sha256: string) {
+    await this.bucket.put(key, bytes, {
+      sha256,
+      httpMetadata: {
+        contentType: "application/octet-stream",
+        cacheControl: "no-store",
+      },
+    });
+  }
+
   async delete(key: string) {
     if (
       !/^backups\/(?:maimaid|chunithmd)\/[a-f0-9-]+\.pb\.gz$/.test(key) &&

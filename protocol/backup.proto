@@ -39,6 +39,9 @@ message Profile {
   int32 b35_rec_limit = 15;
   int32 b15_rec_limit = 16;
   string title = 17;
+  // SGWCMAID 绑定（AES-GCM blob）。属于凭据类数据，永不外泄：
+  // 不进入 JSON 模型、API 投影与日志，仅在 OAuth 合并写回时原样保留。
+  bytes sgwcmaid_binding = 18;
 }
 message Score {
   string profile_id = 1;

@@ -38,12 +38,12 @@ const opaquePayloadSchema = z
     "Opaque payload is invalid.",
   );
 
-const registerStartSchema = z.object({
+export const registerStartSchema = z.object({
   email: z.email(),
   registrationRequest: opaquePayloadSchema,
 });
 
-const registerFinishSchema = z.object({
+export const registerFinishSchema = z.object({
   email: z.email(),
   username: z.string().trim().min(USERNAME_MIN_LENGTH).max(USERNAME_MAX_LENGTH),
   registrationRecord: opaquePayloadSchema,
@@ -52,38 +52,38 @@ const registerFinishSchema = z.object({
   redirectUri: z.string().trim().optional(),
 });
 
-const loginSchema = z.object({
+export const loginSchema = z.object({
   email: z.email(),
   password: z.string().min(1).max(MAX_PASSWORD_LENGTH),
 });
 
-const loginStartSchema = z.object({
+export const loginStartSchema = z.object({
   email: z.email(),
   startLoginRequest: opaquePayloadSchema,
 });
 
-const loginFinishSchema = z.object({
+export const loginFinishSchema = z.object({
   challengeToken: z.string().min(20),
   finishLoginRequest: opaquePayloadSchema,
 });
 
-const refreshSchema = z.object({
+export const refreshSchema = z.object({
   refreshToken: z.string().min(20),
 });
 
-const forgotPasswordSchema = z.object({
+export const forgotPasswordSchema = z.object({
   email: z.email(),
   channel: z.enum(["web", "app"]).optional(),
   redirectUri: z.string().trim().optional(),
 });
 
-const resendVerificationSchema = z.object({
+export const resendVerificationSchema = z.object({
   email: z.email(),
   channel: z.enum(["web", "app"]).optional(),
   redirectUri: z.string().trim().optional(),
 });
 
-const resetPasswordSchema = z.object({
+export const resetPasswordSchema = z.object({
   token: z.string().min(20),
   newPassword: z
     .string()
@@ -94,85 +94,85 @@ const resetPasswordSchema = z.object({
     }),
 });
 
-const resetPasswordStartSchema = z.object({
+export const resetPasswordStartSchema = z.object({
   token: z.string().min(20),
   registrationRequest: opaquePayloadSchema,
 });
 
-const resetPasswordFinishSchema = z.object({
+export const resetPasswordFinishSchema = z.object({
   token: z.string().min(20),
   registrationRecord: opaquePayloadSchema,
   passwordFingerprint: opaquePayloadSchema,
 });
 
-const enrollOpaqueStartSchema = z.object({
+export const enrollOpaqueStartSchema = z.object({
   registrationRequest: opaquePayloadSchema,
 });
 
-const enrollOpaqueFinishSchema = z.object({
+export const enrollOpaqueFinishSchema = z.object({
   registrationRecord: opaquePayloadSchema,
   passwordFingerprint: opaquePayloadSchema,
 });
 
-const passkeyLoginStartSchema = z.object({});
+export const passkeyLoginStartSchema = z.object({});
 
-const passkeyLoginFinishSchema = z.object({
+export const passkeyLoginFinishSchema = z.object({
   challengeToken: z.string().min(20),
   response: z.unknown(),
 });
 
-const totpCodeSchema = z.object({
+export const totpCodeSchema = z.object({
   code: z.string().min(6).max(8),
 });
 
-const mfaTotpLoginSchema = z.object({
+export const mfaTotpLoginSchema = z.object({
   challengeToken: z.string().min(20),
   code: z.string().min(6).max(8),
 });
 
-const mfaBackupCodeLoginSchema = z.object({
+export const mfaBackupCodeLoginSchema = z.object({
   challengeToken: z.string().min(20),
   code: z.string().trim().min(6).max(32),
 });
 
-const mfaPasskeyLoginSchema = z.object({
+export const mfaPasskeyLoginSchema = z.object({
   challengeToken: z.string().min(20),
   response: z.unknown(),
 });
 
-const mfaPasskeyStartSchema = z.object({
+export const mfaPasskeyStartSchema = z.object({
   challengeToken: z.string().min(20),
 });
 
-const passkeyFinishSchema = z.object({
+export const passkeyFinishSchema = z.object({
   response: z.unknown(),
 });
 
-const passkeyRenameSchema = z.object({
+export const passkeyRenameSchema = z.object({
   name: z.string().trim().min(1).max(64),
 });
 
-const verifyEmailQuerySchema = z.object({
+export const verifyEmailQuerySchema = z.object({
   token: z.string().min(20),
 });
 
-const passwordResetQuerySchema = z.object({
+export const passwordResetQuerySchema = z.object({
   token: z.string().min(20),
 });
 
-const appAuthorizationSchema = z.object({
+export const appAuthorizationSchema = z.object({
   clientId: z.enum(["maimaid", "chunithmd"]),
   redirectUri: z.string(),
   codeChallenge: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
 });
-const sessionExchangeSchema = z.object({
+export const sessionExchangeSchema = z.object({
   sessionCode: z.string().min(20),
   clientId: z.enum(["maimaid", "chunithmd"]),
   redirectUri: z.string(),
   codeVerifier: z.string().min(43).max(128),
 });
 
-const updateMeSchema = z.object({
+export const updateMeSchema = z.object({
   username: z
     .string()
     .trim()
