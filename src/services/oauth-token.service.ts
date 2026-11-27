@@ -50,6 +50,7 @@ export type OAuthAuthorizationCodeRow = {
 	codeChallenge: string;
 	scopes: string;
 	profileRestrictions: string;
+	nonce: string | null;
 	expiresAt: string;
 	createdAt: string;
 	consumedAt: string | null;
@@ -162,8 +163,9 @@ export class OAuthTokenService {
 		user: User;
 		clientId: string;
 		scopes: readonly OAuthScope[];
+		extraClaims?: Record<string, unknown>;
 	}): Promise<string> {
-		const claims: Record<string, unknown> = {};
+		const claims: Record<string, unknown> = { ...(input.extraClaims ?? {}) };
 		if (input.scopes.includes("profile")) {
 			claims.handle = `${input.user.username}#${input.user.usernameDiscriminator}`;
 			claims.username = input.user.username;
@@ -349,6 +351,7 @@ export class OAuthTokenService {
 		user: User;
 		clientId: string;
 		scopes: readonly OAuthScope[];
+		idTokenClaims?: Record<string, unknown>;
 	}): Promise<OAuthTokenResponse> {
 		const accessToken = await this.signAccessToken({
 			userId: input.user.id,
@@ -375,6 +378,7 @@ export class OAuthTokenService {
 				user: input.user,
 				clientId: input.clientId,
 				scopes: input.scopes,
+				extraClaims: input.idTokenClaims,
 			});
 		return response;
 	}
@@ -441,6 +445,7 @@ export class OAuthTokenService {
 			user,
 			clientId: app.clientId,
 			scopes,
+			...(row.nonce ? { idTokenClaims: { nonce: row.nonce } } : {}),
 		});
 	}
 

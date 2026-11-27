@@ -77,6 +77,7 @@ export type OAuthAuthorizeInfo = {
 	redirectUri: string;
 	scopes: OAuthScope[];
 	state: string | null;
+	nonce: string | null;
 };
 
 export type OAuthAuthorizeQuery = {
@@ -85,6 +86,7 @@ export type OAuthAuthorizeQuery = {
 	responseType: string;
 	scopes: string[];
 	state: string | null;
+	nonce: string | null;
 	codeChallenge: string;
 	codeChallengeMethod: string;
 };
@@ -466,6 +468,7 @@ export class OAuthAuthorizationService {
 			redirectUri: input.redirectUri,
 			scopes,
 			state: input.state,
+			nonce: input.nonce,
 		};
 	}
 
@@ -508,8 +511,8 @@ export class OAuthAuthorizationService {
 		const code = randomToken(32);
 		const ttl = this.env.OAUTH_CODE_TTL_SECONDS;
 		await this.db.run(
-			`INSERT INTO oauth_authorization_codes(id,appId,authorizationId,userId,codeHash,redirectUri,codeChallenge,scopes,profileRestrictions,expiresAt,createdAt,consumedAt)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,NULL)`,
+			`INSERT INTO oauth_authorization_codes(id,appId,authorizationId,userId,codeHash,redirectUri,codeChallenge,scopes,profileRestrictions,nonce,expiresAt,createdAt,consumedAt)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,NULL)`,
 			crypto.randomUUID(),
 			app.id,
 			authorization.id,
@@ -519,6 +522,7 @@ export class OAuthAuthorizationService {
 			input.codeChallenge,
 			JSON.stringify(scopes),
 			serializeProfileRestrictions(restrictions),
+			input.nonce,
 			new Date(Date.now() + ttl * 1000).toISOString(),
 			now,
 		);

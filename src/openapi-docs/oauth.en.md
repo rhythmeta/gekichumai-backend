@@ -37,6 +37,7 @@ publishes the RSA public key (`kty`, `kid`, `use`, `alg`, `n`, `e`) used for
 **RS256** id_token signatures. Fetch it with `createLocalJWKSet` / `jwtVerify`
 (see step 3); applications never need `client_secret` to verify id_tokens.
 `client_secret` is only used for client authentication at the token endpoint.
+`claims_supported` includes `nonce` in addition to the standard ID-token claims.
 
 CORS allows these endpoints from the origins of approved application redirect
 URIs, so browser apps can bootstrap from discovery.
@@ -74,6 +75,7 @@ https://dash.rhythmeta.org/oauth/authorize
   &response_type=code
   &scope=openid%20profile%20backup.read.maimaid
   &state=YOUR_STATE
+  &nonce=OPTIONAL_NONCE
   &code_challenge=YOUR_CHALLENGE
   &code_challenge_method=S256
 ```
@@ -86,6 +88,10 @@ the backup profiles the application can read.
 
 The authorization code is single-use and expires after **10 minutes**.
 The `redirect_uri` must exactly match a registered callback URI.
+
+`nonce` is optional (1-512 characters). When supplied it is echoed back as the
+`nonce` claim of the `id_token` issued by the authorization-code exchange; the
+refresh-token exchange never includes `nonce`.
 
 #### 2. Exchange the code for tokens
 
@@ -134,6 +140,7 @@ const { payload, protectedHeader } = await jwtVerify(idToken, jwks, {
 });
 // protectedHeader.kid matches the published JWKS entry
 // payload.sub -> stable user id
+// payload.nonce -> the request nonce (authorization-code / device exchanges only)
 // handle, username, username_discriminator, email, email_verified
 // (the last five only when the `profile` scope was granted)
 ```
@@ -206,8 +213,12 @@ Applications registered without redirect URIs use RFC 8628 device authorization:
 
 ```bash
 curl -X POST https://api.rhythmeta.org/oauth/v1/device_authorization \
-  -d client_id="$CLIENT_ID" -d client_secret="$CLIENT_SECRET"
+  -d client_id="$CLIENT_ID" -d client_secret="$CLIENT_SECRET" \
+  -d nonce="$OPTIONAL_NONCE"
 ```
+
+`nonce` is optional (1-512 characters) and is attached to the `id_token`
+returned by the device-code exchange.
 
 ```json
 {

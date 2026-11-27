@@ -1768,6 +1768,7 @@ const FALLBACK_BODIES: Record<string, OpenApiSchema> = {
       "Device authorization request. Client credentials come from the body or HTTP Basic.",
     properties: {
       scope: { type: "string" },
+      nonce: { type: "string", minLength: 1, maxLength: 512 },
       client_id: { type: "string" },
       client_secret: { type: "string" },
     },

@@ -55,6 +55,11 @@ export type BackupProfileSummary = {
   playerRating: number;
   plate: string;
   title: string;
+  /**
+   * Owner-only third-party avatar link (e.g. LXNS). The OAuth API never
+   * exposes this field; the account dashboard may use it as a fallback.
+   */
+  avatarUrl: string | null;
   /** True when the snapshot stores raw avatar bytes for this profile. */
   hasAvatar: boolean;
 };
@@ -228,6 +233,7 @@ export class BackupService {
         playerRating: profile.playerRating,
         plate: profile.plate,
         title: profile.title,
+        avatarUrl: profile.avatarUrl || null,
         hasAvatar: Boolean(readHiddenBytes(profile, AVATAR_BYTES)?.length),
       })),
     };

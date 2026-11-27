@@ -46,6 +46,7 @@ export type OAuthDeviceCodeRow = {
 	deviceCodeHash: string;
 	userCode: string;
 	scopes: string;
+	nonce: string | null;
 	status: "pending" | "approved" | "denied" | "consumed";
 	userId: string | null;
 	authorizationId: string | null;
@@ -182,6 +183,7 @@ export class OAuthDeviceService {
 		appId: string;
 		deviceCodeHash: string;
 		scopes: readonly OAuthScope[];
+		nonce: string | null;
 		intervalSeconds: number;
 		expiresAt: string;
 		createdAt: string;
@@ -190,13 +192,14 @@ export class OAuthDeviceService {
 			const userCode = generateUserCode();
 			try {
 				await this.db.run(
-					`INSERT INTO oauth_device_codes(id,appId,deviceCodeHash,userCode,scopes,status,intervalSeconds,expiresAt,createdAt)
-					VALUES(?,?,?,?,?,'pending',?,?,?)`,
+					`INSERT INTO oauth_device_codes(id,appId,deviceCodeHash,userCode,scopes,nonce,status,intervalSeconds,expiresAt,createdAt)
+					VALUES(?,?,?,?,?,?,'pending',?,?,?)`,
 					crypto.randomUUID(),
 					input.appId,
 					input.deviceCodeHash,
 					userCode,
 					JSON.stringify(input.scopes),
+					input.nonce,
 					input.intervalSeconds,
 					input.expiresAt,
 					input.createdAt,
@@ -217,7 +220,13 @@ export class OAuthDeviceService {
 		clientId: string | null;
 		clientSecret: string | null;
 		scope: string | null;
+		nonce?: string | null;
 	}): Promise<OAuthDeviceAuthorizationResponse> {
+		const nonce = input.nonce?.trim() ?? null;
+		if (nonce !== null && nonce.length === 0)
+			throw invalidRequest("nonce must be 1-512 characters.");
+		if (nonce !== null && nonce.length > 512)
+			throw invalidRequest("nonce must be 1-512 characters.");
 		const app = await this.tokens.authenticateClient(
 			input.clientId,
 			input.clientSecret,
@@ -246,6 +255,7 @@ export class OAuthDeviceService {
 			appId: app.id,
 			deviceCodeHash: await sha256Hex(deviceCode),
 			scopes,
+			nonce,
 			intervalSeconds: interval,
 			expiresAt: new Date(
 				Date.now() + expiresIn * 1000,
@@ -507,6 +517,7 @@ export class OAuthDeviceService {
 			user,
 			clientId: app.clientId,
 			scopes,
+			...(row.nonce ? { idTokenClaims: { nonce: row.nonce } } : {}),
 		});
 	}
 

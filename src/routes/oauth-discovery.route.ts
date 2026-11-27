@@ -78,6 +78,7 @@ export const buildOidcDiscoveryDocument = (
 			"aud",
 			"exp",
 			"iat",
+			"nonce",
 			"handle",
 			"username",
 			"username_discriminator",

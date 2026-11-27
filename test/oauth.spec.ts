@@ -245,6 +245,7 @@ const createApprovedApp = async (
 type ConsentOptions = {
 	scopes?: string[];
 	state?: string | null;
+	nonce?: string | null;
 	decision?: "approve" | "deny";
 	profileRestrictions?: Record<string, string[]>;
 	pkce?: { verifier: string; challenge: string };
@@ -265,6 +266,7 @@ const consent = async (
 			state: options.state ?? "state-123",
 			codeChallenge: pkce.challenge,
 			codeChallengeMethod: "S256",
+			nonce: options.nonce ?? null,
 			decision: options.decision ?? "approve",
 			...(options.profileRestrictions
 				? { profileRestrictions: options.profileRestrictions }
@@ -648,12 +650,14 @@ type DeviceAuthorization = {
 const startDevice = (
 	record: OAuthApp,
 	scope?: string,
+	nonce?: string,
 ): Promise<Response> =>
 	api("POST", "/oauth/v1/device_authorization", {
 		form: {
 			client_id: record.clientId,
 			client_secret: record.clientSecret,
 			...(scope !== undefined ? { scope } : {}),
+			...(nonce !== undefined ? { nonce } : {}),
 		},
 	});
 
@@ -1759,6 +1763,9 @@ describe("OAuth backup access", () => {
 			plate: "MASTER",
 			title: "Alpha Title",
 		});
+		// Owner-only third-party avatar links stay out of the OAuth projection.
+		expect(projectedProfile).not.toHaveProperty("avatarUrl");
+		expect(projectedProfile).not.toHaveProperty("dfUsername");
 		const serialized = JSON.stringify(body);
 		expect(serialized).not.toContain("avatar-a-bytes");
 		expect(serialized).not.toContain("sgw-secret");
@@ -4154,5 +4161,153 @@ describe("OIDC id_token signing", () => {
 		expect(verified.payload.sub).toBe(user.id);
 		expect(verified.payload).not.toHaveProperty("email");
 		expect(verified.payload).not.toHaveProperty("handle");
+	});
+});
+
+describe("OIDC nonce", () => {
+	type JwksDocument = { keys: Array<Record<string, unknown>> };
+
+	const loadJwks = async (): Promise<JwksDocument> => {
+		const response = await api("GET", "/oauth/v1/jwks.json");
+		expect(response.status).toBe(200);
+		return json<JwksDocument>(response);
+	};
+
+	const verifyIdToken = async (token: string, audience: string) => {
+		const jwks = await loadJwks();
+		return jwtVerify(
+			token,
+			createLocalJWKSet({
+				keys: jwks.keys as unknown as JWK[],
+			}),
+			{
+				issuer: env.OAUTH_ISSUER,
+				audience,
+				algorithms: ["RS256"],
+			},
+		);
+	};
+
+	const authorizeUrl = (params: Record<string, string>): string =>
+		`/oauth/v1/authorize?${new URLSearchParams(params).toString()}`;
+
+	it("echoes a valid nonce on the authorize info and rejects invalid lengths", async () => {
+		const developer = await createUser();
+		const admin = await createUser({ isAdmin: true });
+		const record = await createApprovedApp(developer, admin);
+		const pkce = await createPkce();
+		const base = {
+			client_id: record.clientId,
+			redirect_uri: record.redirectUris[0]!,
+			response_type: "code",
+			scope: "openid",
+			code_challenge: pkce.challenge,
+			code_challenge_method: "S256",
+		};
+
+		const withNonce = await api(
+			"GET",
+			authorizeUrl({ ...base, nonce: "nonce-123" }),
+		);
+		expect(withNonce.status).toBe(200);
+		expect(
+			(await json<{ nonce: string | null }>(withNonce)).nonce,
+		).toBe("nonce-123");
+
+		const withoutNonce = await api("GET", authorizeUrl(base));
+		expect(
+			(await json<{ nonce: string | null }>(withoutNonce)).nonce,
+		).toBeNull();
+
+		expect(
+			(
+				await api(
+					"GET",
+					authorizeUrl({ ...base, nonce: "x".repeat(513) }),
+				)
+			).status,
+		).toBe(400);
+		expect(
+			(await api("GET", authorizeUrl({ ...base, nonce: "" }))).status,
+		).toBe(400);
+	});
+
+	it("adds the code-flow nonce to id_tokens but not to refreshed id_tokens", async () => {
+		const developer = await createUser();
+		const admin = await createUser({ isAdmin: true });
+		const user = await createUser();
+		const record = await createApprovedApp(developer, admin);
+
+		const tokens = await obtainTokens(user, record, {
+			scopes: ["openid"],
+			nonce: "nonce-code",
+		});
+		const verified = await verifyIdToken(
+			tokens.id_token!,
+			record.clientId,
+		);
+		expect(verified.payload.nonce).toBe("nonce-code");
+
+		const refreshed = await json<OAuthTokenResponse>(
+			await refreshTokens(record, tokens.refresh_token),
+		);
+		const refreshedVerified = await verifyIdToken(
+			refreshed.id_token!,
+			record.clientId,
+		);
+		expect(refreshedVerified.payload).not.toHaveProperty("nonce");
+
+		const withoutNonce = await obtainTokens(user, record, {
+			scopes: ["openid"],
+		});
+		const plainVerified = await verifyIdToken(
+			withoutNonce.id_token!,
+			record.clientId,
+		);
+		expect(plainVerified.payload).not.toHaveProperty("nonce");
+
+		const tooLong = await consent(user, record, {
+			scopes: ["openid"],
+			nonce: "x".repeat(513),
+		});
+		expect(tooLong.status).toBe(400);
+	});
+
+	it("carries the device authorization nonce into the device id_token", async () => {
+		const developer = await createUser();
+		const admin = await createUser({ isAdmin: true });
+		const user = await createUser();
+		const record = await createApprovedApp(developer, admin);
+
+		const started = await startDevice(record, "openid", "nonce-device");
+		expect(started.status).toBe(200);
+		const device = await json<{
+			device_code: string;
+			user_code: string;
+		}>(started);
+		expect(
+			(
+				await authorizeDevice(user, {
+					userCode: device.user_code,
+					decision: "approve",
+				})
+			).status,
+		).toBe(200);
+		const tokens = await json<OAuthTokenResponse>(
+			await pollDevice(record, device.device_code),
+		);
+		const verified = await verifyIdToken(
+			tokens.id_token!,
+			record.clientId,
+		);
+		expect(verified.payload.nonce).toBe("nonce-device");
+
+		const tooLong = await startDevice(
+			record,
+			"openid",
+			"x".repeat(513),
+		);
+		expect(tooLong.status).toBe(400);
+		expect((await errorBody(tooLong)).error).toBe("invalid_request");
 	});
 });

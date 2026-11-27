@@ -192,6 +192,7 @@ describe("Account backup profiles", () => {
 				playerRating: 15234,
 				plate: "MASTER",
 				title: "Alpha Title",
+				avatarUrl: "https://assets.example.com/avatar.png",
 				hasAvatar: true,
 			},
 			{
@@ -203,6 +204,7 @@ describe("Account backup profiles", () => {
 				playerRating: 0,
 				plate: "",
 				title: "",
+				avatarUrl: null,
 				hasAvatar: false,
 			},
 		]);

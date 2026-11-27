@@ -30,7 +30,8 @@ Issuer 为 `https://api.rhythmeta.org/oauth/v1`，因此
 `jwks_uri` 指向 `GET https://api.rhythmeta.org/oauth/v1/jwks.json`，发布
 **RS256** 签名所用的 RSA 公钥（`kty`、`kid`、`use`、`alg`、`n`、`e`）。
 请用 `createLocalJWKSet` / `jwtVerify` 拉取并验签（见第 3 步）；验签不需要
-`client_secret`，它只用于令牌端点的客户端认证。
+`client_secret`，它只用于令牌端点的客户端认证。`claims_supported` 除标准
+ID-token claims 外还包含 `nonce`。
 
 discovery 端点对已批准应用回调 origin 开放 CORS，浏览器应用可直接引导。
 
@@ -67,6 +68,7 @@ https://dash.rhythmeta.org/oauth/authorize
   &response_type=code
   &scope=openid%20profile%20backup.read.maimaid
   &state=YOUR_STATE
+  &nonce=OPTIONAL_NONCE
   &code_challenge=YOUR_CHALLENGE
   &code_challenge_method=S256
 ```
@@ -77,6 +79,9 @@ https://dash.rhythmeta.org/oauth/authorize
 - 拒绝：`302 {redirect_uri}?error=access_denied&state=...`
 
 授权码一次性使用，有效期 **10 分钟**；`redirect_uri` 必须与注册的回调地址完全一致。
+
+`nonce` 可选（1..512 字符）。传入后会原样写入授权码兑换所得 `id_token` 的
+`nonce` claim；refresh token 兑换的 `id_token` 不包含 `nonce`。
 
 ### 2. 兑换令牌
 
@@ -123,6 +128,7 @@ const { payload, protectedHeader } = await jwtVerify(idToken, jwks, {
 });
 // protectedHeader.kid 与 JWKS 中的条目一致
 // payload.sub -> 稳定的用户 ID
+// payload.nonce -> 请求中的 nonce（仅授权码/设备码兑换）
 // handle, username, username_discriminator, email, email_verified
 // （后五项仅在授予 profile scope 时存在）
 ```
@@ -187,8 +193,11 @@ curl -H "Authorization: Bearer $ACCESS_TOKEN" \
 
 ```bash
 curl -X POST https://api.rhythmeta.org/oauth/v1/device_authorization \
-  -d client_id="$CLIENT_ID" -d client_secret="$CLIENT_SECRET"
+  -d client_id="$CLIENT_ID" -d client_secret="$CLIENT_SECRET" \
+  -d nonce="$OPTIONAL_NONCE"
 ```
+
+`nonce` 可选（1..512 字符），会原样附加到设备码兑换返回的 `id_token`。
 
 ```json
 {

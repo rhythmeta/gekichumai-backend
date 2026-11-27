@@ -149,6 +149,7 @@ describe("OIDC discovery", () => {
 				"aud",
 				"exp",
 				"iat",
+				"nonce",
 				"handle",
 				"username",
 				"username_discriminator",

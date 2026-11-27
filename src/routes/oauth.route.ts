@@ -137,6 +137,7 @@ export const authorizeQuerySchema = z.object({
 	state: z.string().optional(),
 	code_challenge: z.string().optional(),
 	code_challenge_method: z.string().optional(),
+	nonce: z.string().trim().min(1).max(512).optional(),
 });
 
 export const consentSchema = z.object({
@@ -146,6 +147,7 @@ export const consentSchema = z.object({
 	state: z.string().nullish(),
 	codeChallenge: z.string(),
 	codeChallengeMethod: z.string(),
+	nonce: z.string().trim().min(1).max(512).nullish(),
 	decision: z.enum(["approve", "deny"]),
 	profileRestrictions: z
 		.record(z.string().max(64), z.array(z.string()))
@@ -298,6 +300,7 @@ oauthRuntimeRoute.get(
 				responseType: query.response_type ?? "",
 				scopes: parseScopeString(query.scope ?? ""),
 				state: query.state ?? null,
+				nonce: query.nonce ?? null,
 				codeChallenge: query.code_challenge ?? "",
 				codeChallengeMethod: query.code_challenge_method ?? "",
 			});
@@ -326,6 +329,7 @@ oauthRuntimeRoute.post(
 				responseType: "code",
 				scopes: body.scopes,
 				state: body.state ?? null,
+				nonce: body.nonce ?? null,
 				codeChallenge: body.codeChallenge,
 				codeChallengeMethod: body.codeChallengeMethod,
 				decision: body.decision,
@@ -401,6 +405,7 @@ oauthRuntimeRoute.post("/device_authorization", async (c) => {
 			clientId,
 			clientSecret,
 			scope: params.scope ?? null,
+			nonce: params.nonce ?? null,
 		}),
 	);
 });
