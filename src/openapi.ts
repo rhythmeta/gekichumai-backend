@@ -1,5 +1,5 @@
 import "reflect-metadata";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Hono } from "hono";
@@ -61,7 +61,7 @@ type OpenApiDocument = {
     version: string;
   };
   servers: Array<{ url: string; description: string }>;
-  tags: Array<{ name: string }>;
+  tags: Array<{ name: string; description?: string }>;
   paths: Record<string, OpenApiPathItem>;
   components: {
     schemas: Record<string, OpenApiSchema>;
@@ -92,6 +92,35 @@ const METHOD_CALLS = new Set([
   "options",
   "head",
 ]);
+
+/**
+ * Prose shown at the top of each tag section in `/docs`.
+ *
+ * The OAuth integration guide lives in `openapi.oauth-guide.md` so it can be
+ * edited as Markdown without touching the generator. Every endpoint schema in
+ * this document is still derived from the route types and Zod validators.
+ */
+const loadOAuthGuide = (): string => {
+  try {
+    return readFileSync(
+      new URL("./openapi.oauth-guide.md", import.meta.url),
+      "utf8",
+    ).trim();
+  } catch {
+    return "OAuth 2.0 / OpenID Connect integration guide.";
+  }
+};
+
+const TAG_DESCRIPTIONS: Readonly<Record<string, string>> = {
+  auth: "Account authentication for the dashboard: email/password (OPAQUE), MFA challenges, refresh tokens and password recovery.",
+  mfa: "Multi-factor authentication: TOTP, WebAuthn passkeys and one-time recovery codes.",
+  admin: "Administrator account management (list, create and disable accounts).",
+  oauth: loadOAuthGuide(),
+  community: "Community aliases per game: submit candidates, vote and read the approved alias sync feed.",
+  "community-admin": "Administrator moderation of community alias candidates.",
+  backups: "Signed cloud backup uploads, checksum-verified commits, listing and deletion (the latest three snapshots are kept per game).",
+  system: "Health checks for the Worker and its D1 binding.",
+};
 
 // ---------------------------------------------------------------------------
 // Generic schema helpers
@@ -1791,7 +1820,12 @@ export const buildOpenApiDocument = (
     ],
     tags: [...tags]
       .sort((a, b) => a.localeCompare(b))
-      .map((name) => ({ name })),
+      .map((name) => ({
+        name,
+        ...(TAG_DESCRIPTIONS[name]
+          ? { description: TAG_DESCRIPTIONS[name] }
+          : {}),
+      })),
     paths,
     components: {
       schemas: { ...ERROR_COMPONENTS, ...ZOD_COMPONENTS },

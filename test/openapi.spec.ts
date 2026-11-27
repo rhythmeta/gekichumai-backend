@@ -28,6 +28,7 @@ type Operation = {
 
 type Document = {
   openapi: string;
+  tags: Array<{ name: string; description?: string }>;
   paths: Record<string, Record<string, Operation>>;
   components: {
     schemas: Record<string, Schema>;
@@ -629,5 +630,30 @@ describe("OpenAPI re-review fields", () => {
         "createdAt",
       ]),
     );
+  });
+});
+
+describe("OpenAPI tag guides", () => {
+  it("describes every tag and embeds the OAuth / OIDC integration guide", () => {
+    expect(document.tags.length).toBeGreaterThan(0);
+    for (const tag of document.tags) {
+      expect(tag.name).toBeTruthy();
+      expect((tag.description ?? "").trim().length).toBeGreaterThan(20);
+    }
+    const oauth = document.tags.find((tag) => tag.name === "oauth");
+    expect(oauth?.description).toBeDefined();
+    for (const keyword of [
+      "Authorization Code",
+      "PKCE",
+      "client_secret",
+      "id_token",
+      "userinfo",
+      "device_code",
+      "refresh_token",
+      "backup.read.maimaid",
+    ]) {
+      expect(oauth!.description).toContain(keyword);
+    }
+    expect(oauth!.description!.length).toBeGreaterThan(2000);
   });
 });
