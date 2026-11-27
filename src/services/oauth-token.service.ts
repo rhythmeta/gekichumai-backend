@@ -156,9 +156,15 @@ export class OAuthTokenService {
 			.sign(this.secret());
 	}
 
+	/**
+	 * OIDC Core 10.1: HS256 id_tokens are signed with the client's own
+	 * `client_secret`, so the relying party can verify them offline without the
+	 * server's internal JWT key.
+	 */
 	async signIdToken(input: {
 		user: User;
 		clientId: string;
+		clientSecret: string;
 		scopes: readonly OAuthScope[];
 	}): Promise<string> {
 		const claims: Record<string, unknown> = {};
@@ -176,7 +182,7 @@ export class OAuthTokenService {
 			.setAudience(input.clientId)
 			.setIssuedAt()
 			.setExpirationTime(`${this.env.OAUTH_ACCESS_TTL_SECONDS}s`)
-			.sign(this.secret());
+			.sign(this.encoder.encode(input.clientSecret));
 	}
 
 	/** PKCE S256 only: plain is never accepted. */
@@ -346,6 +352,7 @@ export class OAuthTokenService {
 		authorizationId: string;
 		user: User;
 		clientId: string;
+		clientSecret: string;
 		scopes: readonly OAuthScope[];
 	}): Promise<OAuthTokenResponse> {
 		const accessToken = await this.signAccessToken({
@@ -372,6 +379,7 @@ export class OAuthTokenService {
 			response.id_token = await this.signIdToken({
 				user: input.user,
 				clientId: input.clientId,
+				clientSecret: input.clientSecret,
 				scopes: input.scopes,
 			});
 		return response;
@@ -438,6 +446,7 @@ export class OAuthTokenService {
 			authorizationId: authorization.id,
 			user,
 			clientId: app.clientId,
+			clientSecret: app.clientSecret,
 			scopes,
 		});
 	}
@@ -503,6 +512,7 @@ export class OAuthTokenService {
 			authorizationId: authorization.id,
 			user,
 			clientId: app.clientId,
+			clientSecret: app.clientSecret,
 			scopes: requestedScopes,
 		});
 	}
