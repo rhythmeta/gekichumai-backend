@@ -506,7 +506,6 @@ export class OAuthDeviceService {
 			authorizationId: authorization.id,
 			user,
 			clientId: app.clientId,
-			clientSecret: app.clientSecret,
 			scopes,
 		});
 	}

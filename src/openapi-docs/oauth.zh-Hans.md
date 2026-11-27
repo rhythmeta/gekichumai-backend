@@ -27,10 +27,10 @@ Issuer 为 `https://api.rhythmeta.org/oauth/v1`，因此
 `device_authorization_endpoint`、`jwks_uri`、`scopes_supported`、
 `grant_types_supported`、`code_challenge_methods_supported`，而不是硬编码。
 
-`jwks_uri` 指向 `GET https://api.rhythmeta.org/oauth/v1/jwks.json`，返回
-`{ "keys": [] }`：id_token 使用 **应用 `client_secret` 的 HS256 对称签名**
-（OIDC Core 10.1），没有可公开的公钥。请用该 secret 离线验签，并校验 `iss`、
-`aud == client_id`、`sub`、`exp` 与 `iat`。
+`jwks_uri` 指向 `GET https://api.rhythmeta.org/oauth/v1/jwks.json`，发布
+**RS256** 签名所用的 RSA 公钥（`kty`、`kid`、`use`、`alg`、`n`、`e`）。
+请用 `createLocalJWKSet` / `jwtVerify` 拉取并验签（见第 3 步）；验签不需要
+`client_secret`，它只用于令牌端点的客户端认证。
 
 discovery 端点对已批准应用回调 origin 开放 CORS，浏览器应用可直接引导。
 
@@ -107,20 +107,28 @@ curl -X POST https://api.rhythmeta.org/oauth/v1/token \
 
 ### 3. 校验 ID Token
 
-`id_token` 使用 **应用 `client_secret` 做 HS256 签名**（OIDC Core 10.1），机密客户端可以离线验签：
+`id_token` 使用 **RS256** 签名，对应公钥发布在 `jwks_uri`。按 token header 中的
+`kid` 选择公钥，并校验 `iss`、`aud`、`exp` 与 `sub`：
 
 ```js
-import { jwtVerify } from "jose";
+import { createLocalJWKSet, jwtVerify } from "jose";
 
-const { payload } = await jwtVerify(idToken, new TextEncoder().encode(clientSecret), {
+const jwks = createLocalJWKSet(
+  await (await fetch("https://api.rhythmeta.org/oauth/v1/jwks.json")).json(),
+);
+const { payload, protectedHeader } = await jwtVerify(idToken, jwks, {
   issuer: "https://api.rhythmeta.org/oauth/v1",
   audience: clientId,
-  algorithms: ["HS256"],
+  algorithms: ["RS256"],
 });
+// protectedHeader.kid 与 JWKS 中的条目一致
 // payload.sub -> 稳定的用户 ID
 // handle, username, username_discriminator, email, email_verified
 // （后五项仅在授予 profile scope 时存在）
 ```
+
+签名私钥轮换后 `jwks_uri` 会出现新的 `kid`；旧 id_token 在过期前仍可用缓存的
+旧公钥验证。`client_secret` 不是签名密钥，不能用于验签。
 
 `client_secret` 必须保存在服务端。纯前端应用应通过自己的后端兑换令牌。
 

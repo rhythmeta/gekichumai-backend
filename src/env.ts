@@ -53,6 +53,7 @@ const schema = z.object({
     .int()
     .positive()
     .default(5),
+  OAUTH_ID_TOKEN_PRIVATE_JWK: z.string().min(1),
 });
 export type Env = z.infer<typeof schema>;
 export const parseEnv = (input: unknown): Env => schema.parse(input);

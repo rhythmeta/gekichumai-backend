@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { TOKENS } from "../di/tokens.js";
 import type { Env } from "../env.js";
 import { OAUTH_SCOPES } from "../lib/oauth-scopes.js";
+import { getOidcPublicJwks } from "../lib/oidc-signing.js";
 import type { AppEnv } from "../types/hono.js";
 
 /** OpenID Provider Configuration (OpenID Connect Discovery 1.0). */
@@ -28,17 +29,14 @@ export type OidcDiscoveryDocument = {
 	service_documentation: string;
 };
 
-/** Minimal JWK shape; Rhythmeta signs id_tokens with HS256 only. */
+/** Public RSA JWK; Rhythmeta signs id_tokens with RS256. */
 export type OidcJsonWebKey = {
-	kty: string;
-	kid?: string;
-	use?: string;
-	alg?: string;
-	crv?: string;
-	x?: string;
-	y?: string;
-	n?: string;
-	e?: string;
+	kty: "RSA";
+	kid: string;
+	use: "sig";
+	alg: "RS256";
+	n: string;
+	e: string;
 };
 
 export type OidcJwksDocument = {
@@ -73,7 +71,7 @@ export const buildOidcDiscoveryDocument = (
 		code_challenge_methods_supported: ["S256"],
 		scopes_supported: [...OAUTH_SCOPES],
 		subject_types_supported: ["public"],
-		id_token_signing_alg_values_supported: ["HS256"],
+		id_token_signing_alg_values_supported: ["RS256"],
 		claims_supported: [
 			"iss",
 			"sub",
@@ -94,11 +92,10 @@ export const buildOidcDiscoveryDocument = (
 	};
 };
 
-/**
- * HS256 id_tokens are verified with the client's own `client_secret`, so the
- * provider has no public signing keys to publish.
- */
-export const buildOidcJwksDocument = (): OidcJwksDocument => ({ keys: [] });
+/** Publishes the RSA public key used to verify RS256 id_tokens. */
+export const buildOidcJwksDocument = (
+	env: Env,
+): Promise<OidcJwksDocument> => getOidcPublicJwks(env.OAUTH_ID_TOKEN_PRIVATE_JWK);
 
 export const oauthDiscoveryRoute = new Hono<AppEnv>();
 
@@ -108,4 +105,8 @@ oauthDiscoveryRoute.get("/openid-configuration", (c) =>
 
 export const oauthJwksRoute = new Hono<AppEnv>();
 
-oauthJwksRoute.get("/jwks.json", (c) => c.json(buildOidcJwksDocument()));
+oauthJwksRoute.get("/jwks.json", async (c) =>
+	c.json(
+		await buildOidcJwksDocument(c.var.resolve<Env>(TOKENS.Env)),
+	),
+);

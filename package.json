@@ -15,7 +15,8 @@
     "format": "prettier . --write",
     "format:check": "prettier . --check",
     "openapi:build": "tsx scripts/generate-openapi.ts",
-    "prepare:worker": "node scripts/prepare-opaque-worker.mjs"
+    "prepare:worker": "node scripts/prepare-opaque-worker.mjs",
+    "generate:oidc-key": "node scripts/generate-oidc-signing-key.mjs"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.908.0",

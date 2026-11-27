@@ -3,6 +3,7 @@ import { SignJWT, jwtVerify } from "jose";
 import type { Env } from "../env.js";
 import { Database, nowISO, type User } from "../db/database.js";
 import { AppError } from "../lib/errors.js";
+import { signOidcIdToken } from "../lib/oidc-signing.js";
 import {
 	randomToken,
 	secretsMatch,
@@ -156,15 +157,10 @@ export class OAuthTokenService {
 			.sign(this.secret());
 	}
 
-	/**
-	 * OIDC Core 10.1: HS256 id_tokens are signed with the client's own
-	 * `client_secret`, so the relying party can verify them offline without the
-	 * server's internal JWT key.
-	 */
+	/** Signs an RS256 id_token; relying parties verify it via `jwks_uri`. */
 	async signIdToken(input: {
 		user: User;
 		clientId: string;
-		clientSecret: string;
 		scopes: readonly OAuthScope[];
 	}): Promise<string> {
 		const claims: Record<string, unknown> = {};
@@ -175,14 +171,14 @@ export class OAuthTokenService {
 			claims.email = input.user.email;
 			claims.email_verified = Boolean(input.user.emailVerifiedAt);
 		}
-		return new SignJWT(claims)
-			.setProtectedHeader({ alg: "HS256", typ: "JWT" })
-			.setSubject(input.user.id)
-			.setIssuer(this.env.OAUTH_ISSUER)
-			.setAudience(input.clientId)
-			.setIssuedAt()
-			.setExpirationTime(`${this.env.OAUTH_ACCESS_TTL_SECONDS}s`)
-			.sign(this.encoder.encode(input.clientSecret));
+		return signOidcIdToken({
+			privateJwkJson: this.env.OAUTH_ID_TOKEN_PRIVATE_JWK,
+			issuer: this.env.OAUTH_ISSUER,
+			audience: input.clientId,
+			subject: input.user.id,
+			ttlSeconds: this.env.OAUTH_ACCESS_TTL_SECONDS,
+			claims,
+		});
 	}
 
 	/** PKCE S256 only: plain is never accepted. */
@@ -352,7 +348,6 @@ export class OAuthTokenService {
 		authorizationId: string;
 		user: User;
 		clientId: string;
-		clientSecret: string;
 		scopes: readonly OAuthScope[];
 	}): Promise<OAuthTokenResponse> {
 		const accessToken = await this.signAccessToken({
@@ -379,7 +374,6 @@ export class OAuthTokenService {
 			response.id_token = await this.signIdToken({
 				user: input.user,
 				clientId: input.clientId,
-				clientSecret: input.clientSecret,
 				scopes: input.scopes,
 			});
 		return response;
@@ -446,7 +440,6 @@ export class OAuthTokenService {
 			authorizationId: authorization.id,
 			user,
 			clientId: app.clientId,
-			clientSecret: app.clientSecret,
 			scopes,
 		});
 	}
@@ -512,7 +505,6 @@ export class OAuthTokenService {
 			authorizationId: authorization.id,
 			user,
 			clientId: app.clientId,
-			clientSecret: app.clientSecret,
 			scopes: requestedScopes,
 		});
 	}

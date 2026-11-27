@@ -11,9 +11,11 @@ import { parseEnv } from "../src/env.js";
 import { hash } from "bcryptjs";
 import * as opaque from "@serenity-kit/opaque";
 import { applyMigrations } from "./support/d1.js";
+import { OIDC_TEST_PRIVATE_JWK } from "./support/oidc-signing-key.js";
 let mf: Miniflare, db: Database, auth: AuthService, bucket: R2Bucket;
 const env = parseEnv({
   JWT_ACCESS_SECRET: "testing-only-secret-with-at-least-32-bytes",
+  OAUTH_ID_TOKEN_PRIVATE_JWK: OIDC_TEST_PRIVATE_JWK,
   OPAQUE_SERVER_SETUP: "unused",
   S3_ENDPOINT: "https://example.r2.cloudflarestorage.com",
   S3_BUCKET: "test",

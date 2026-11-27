@@ -2,7 +2,17 @@ import "reflect-metadata";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { readFile } from "node:fs/promises";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
-import { jwtVerify } from "jose";
+import {
+	createLocalJWKSet,
+	decodeProtectedHeader,
+	jwtVerify,
+	type JWK,
+} from "jose";
+import {
+	OIDC_OTHER_KID,
+	OIDC_OTHER_PRIVATE_JWK,
+	OIDC_TEST_KID,
+} from "./support/oidc-signing-key.js";
 import { Database } from "../src/db/database.js";
 import { createApp } from "../src/app.js";
 import { parseEnv, type Env } from "../src/env.js";
@@ -34,9 +44,11 @@ import type {
 import type { OAuthAuthorization } from "../src/services/oauth-authorization.service.js";
 import type { OAuthTokenResponse } from "../src/services/oauth-token.service.js";
 import worker from "../src/worker.js";
+import { OIDC_TEST_PRIVATE_JWK } from "./support/oidc-signing-key.js";
 
 const env: Env = parseEnv({
 	JWT_ACCESS_SECRET: "testing-only-secret-with-at-least-32-bytes",
+	OAUTH_ID_TOKEN_PRIVATE_JWK: OIDC_TEST_PRIVATE_JWK,
 	OPAQUE_SERVER_SETUP: "unused",
 	S3_ENDPOINT: "https://example.r2.cloudflarestorage.com",
 	S3_BUCKET: "test",
@@ -3953,33 +3965,93 @@ describe("OAuth admin re-review", () => {
 });
 
 describe("OIDC id_token signing", () => {
-	const encoder = new TextEncoder();
+	type JwksDocument = { keys: Array<Record<string, unknown>> };
 
-	const verifyWith = (token: string, secret: string, audience: string) =>
-		jwtVerify(token, encoder.encode(secret), {
+	const loadJwks = async (): Promise<JwksDocument> => {
+		const response = await api("GET", "/oauth/v1/jwks.json");
+		expect(response.status).toBe(200);
+		return json<JwksDocument>(response);
+	};
+
+	const verifierFor = (keys: Array<Record<string, unknown>>) =>
+		createLocalJWKSet({ keys: keys as unknown as JWK[] });
+
+	const verifyIdToken = (
+		token: string,
+		keys: Array<Record<string, unknown>>,
+		audience: string,
+	) =>
+		jwtVerify(token, verifierFor(keys), {
 			issuer: env.OAUTH_ISSUER,
 			audience,
+			algorithms: ["RS256"],
 		});
 
-	it("signs id_tokens with the client secret on every grant path", async () => {
+	const otherPublicKeys = () => {
+		const other = JSON.parse(OIDC_OTHER_PRIVATE_JWK) as {
+			n: string;
+			e: string;
+		};
+		return [
+			{
+				kty: "RSA",
+				kid: OIDC_OTHER_KID,
+				use: "sig",
+				alg: "RS256",
+				n: other.n,
+				e: other.e,
+			},
+		];
+	};
+
+	it("publishes an RSA public JWKS without private parameters", async () => {
+		const jwks = await loadJwks();
+		expect(jwks.keys).toHaveLength(1);
+		const key = jwks.keys[0]!;
+		expect(key).toMatchObject({
+			kty: "RSA",
+			kid: OIDC_TEST_KID,
+			use: "sig",
+			alg: "RS256",
+			e: "AQAB",
+		});
+		expect(typeof key.n).toBe("string");
+		for (const privateParameter of [
+			"d",
+			"p",
+			"q",
+			"dp",
+			"dq",
+			"qi",
+			"oth",
+		])
+			expect(key).not.toHaveProperty(privateParameter);
+	});
+
+	it("signs id_tokens with RS256 on every grant path and verifies them via JWKS", async () => {
 		const developer = await createUser();
 		const admin = await createUser({ isAdmin: true });
 		const user = await createUser();
 		const record = await createApprovedApp(developer, admin, {
 			name: "OIDC Client",
 		});
-		const other = await createApprovedApp(developer, admin, {
-			name: "Other Client",
-		});
+		const jwks = await loadJwks();
+		const publishedKid = jwks.keys[0]!.kid;
 
 		// 1) authorization_code
 		const tokens = await obtainTokens(user, record, {
 			scopes: ["openid", "profile"],
 		});
 		expect(tokens.id_token).toBeTruthy();
-		const verified = await verifyWith(
+		const header = decodeProtectedHeader(tokens.id_token!);
+		expect(header).toMatchObject({
+			alg: "RS256",
+			typ: "JWT",
+			kid: publishedKid,
+		});
+		const verified = await verifyIdToken(
 			tokens.id_token!,
-			record.clientSecret,
+			jwks.keys,
 			record.clientId,
 		);
 		expect(verified.payload).toMatchObject({
@@ -3995,49 +4067,20 @@ describe("OIDC id_token signing", () => {
 		expect(verified.payload.iat).toBeTypeOf("number");
 		expect(verified.payload.exp).toBeTypeOf("number");
 
-		// The server-side signing key and another app's secret cannot verify it.
-		await expect(
-			verifyWith(
-				tokens.id_token!,
-				env.JWT_ACCESS_SECRET,
-				record.clientId,
-			),
-		).rejects.toThrow();
-		await expect(
-			verifyWith(
-				tokens.id_token!,
-				other.clientSecret,
-				record.clientId,
-			),
-		).rejects.toThrow();
-		await expect(
-			verifyWith(
-				tokens.id_token!,
-				record.clientSecret,
-				other.clientId,
-			),
-		).rejects.toThrow();
-
-		// 2) refresh_token
-		const refreshed = await refreshTokens(record, tokens.refresh_token);
-		expect(refreshed.status).toBe(200);
-		const refreshedBody = await json<OAuthTokenResponse>(refreshed);
-		expect(refreshedBody.id_token).toBeTruthy();
-		const refreshedVerified = await verifyWith(
-			refreshedBody.id_token!,
-			record.clientSecret,
-			record.clientId,
+		// Refresh tokens keep the same signing key/kid.
+		const refreshed = await json<OAuthTokenResponse>(
+			await refreshTokens(record, tokens.refresh_token),
 		);
-		expect(refreshedVerified.payload.sub).toBe(user.id);
-		await expect(
-			verifyWith(
-				refreshedBody.id_token!,
-				env.JWT_ACCESS_SECRET,
-				record.clientId,
-			),
-		).rejects.toThrow();
+		expect(decodeProtectedHeader(refreshed.id_token!)).toMatchObject({
+			alg: "RS256",
+			kid: publishedKid,
+		});
+		expect(
+			(await verifyIdToken(refreshed.id_token!, jwks.keys, record.clientId))
+				.payload.sub,
+		).toBe(user.id);
 
-		// 3) device_code
+		// Device-code tokens are signed the same way.
 		const started = await startDeviceOk(record, "openid");
 		expect(
 			(
@@ -4051,24 +4094,42 @@ describe("OIDC id_token signing", () => {
 			await pollDevice(record, started.device_code),
 		);
 		expect(deviceTokens.id_token).toBeTruthy();
-		const deviceVerified = await verifyWith(
-			deviceTokens.id_token!,
-			record.clientSecret,
-			record.clientId,
-		);
-		expect(deviceVerified.payload).toMatchObject({
-			sub: user.id,
-			aud: record.clientId,
+		expect(decodeProtectedHeader(deviceTokens.id_token!)).toMatchObject({
+			alg: "RS256",
+			kid: publishedKid,
 		});
+		expect(
+			(
+				await verifyIdToken(
+					deviceTokens.id_token!,
+					jwks.keys,
+					record.clientId,
+				)
+			).payload.sub,
+		).toBe(user.id);
+
+		// Another RSA key must not verify these tokens.
 		await expect(
-			verifyWith(
-				deviceTokens.id_token!,
-				env.JWT_ACCESS_SECRET,
+			verifyIdToken(
+				tokens.id_token!,
+				otherPublicKeys(),
 				record.clientId,
 			),
 		).rejects.toThrow();
+		// client_secret is for client authentication only, never a signing key.
+		await expect(
+			jwtVerify(
+				tokens.id_token!,
+				new TextEncoder().encode(record.clientSecret),
+				{
+					issuer: env.OAUTH_ISSUER,
+					audience: record.clientId,
+					algorithms: ["HS256"],
+				},
+			),
+		).rejects.toThrow();
 
-		// Without the openid scope no id_token is issued.
+		// No openid scope means no id_token at all.
 		const profileOnly = await obtainTokens(user, record, {
 			scopes: ["profile"],
 		});
@@ -4084,9 +4145,10 @@ describe("OIDC id_token signing", () => {
 			scopes: ["openid"],
 		});
 		expect(tokens.id_token).toBeTruthy();
-		const verified = await verifyWith(
+		const jwks = await loadJwks();
+		const verified = await verifyIdToken(
 			tokens.id_token!,
-			record.clientSecret,
+			jwks.keys,
 			record.clientId,
 		);
 		expect(verified.payload.sub).toBe(user.id);

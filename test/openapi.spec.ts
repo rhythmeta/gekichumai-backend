@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { createApp, registerOpenApiRoutes } from "../src/app.js";
 import { parseEnv } from "../src/env.js";
 import { buildOpenApiDocument } from "../src/openapi.js";
+import { OIDC_TEST_PRIVATE_JWK } from "./support/oidc-signing-key.js";
 
 type Schema = Record<string, unknown>;
 type Operation = {
@@ -39,6 +40,7 @@ type Document = {
 
 const env = parseEnv({
   JWT_ACCESS_SECRET: "testing-only-secret-with-at-least-32-bytes",
+  OAUTH_ID_TOKEN_PRIVATE_JWK: OIDC_TEST_PRIVATE_JWK,
   OPAQUE_SERVER_SETUP: "unused",
   S3_ENDPOINT: "https://example.r2.cloudflarestorage.com",
   S3_BUCKET: "test",

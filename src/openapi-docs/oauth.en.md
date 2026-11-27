@@ -33,10 +33,10 @@ the OpenID Connect Discovery 1.0 canonical location. Use the `issuer`,
 hard-coding them.
 
 `jwks_uri` points to `GET https://api.rhythmeta.org/oauth/v1/jwks.json`, which
-returns `{ "keys": [] }`: id_tokens are signed with **HS256 using your
-application's `client_secret`** (OIDC Core 10.1), so there are no public signing
-keys to publish. Verify `id_token` offline with that secret and check `iss`,
-`aud == client_id`, `sub`, `exp` and `iat`.
+publishes the RSA public key (`kty`, `kid`, `use`, `alg`, `n`, `e`) used for
+**RS256** id_token signatures. Fetch it with `createLocalJWKSet` / `jwtVerify`
+(see step 3); applications never need `client_secret` to verify id_tokens.
+`client_secret` is only used for client authentication at the token endpoint.
 
 CORS allows these endpoints from the origins of approved application redirect
 URIs, so browser apps can bootstrap from discovery.
@@ -117,21 +117,31 @@ curl -X POST https://api.rhythmeta.org/oauth/v1/token \
 
 #### 3. Validate the ID token
 
-`id_token` is signed with **HS256 using the application `client_secret`**
-(OIDC Core 10.1), so confidential clients can verify it offline:
+`id_token` is signed with **RS256**. The matching public key is published at
+`jwks_uri`; select it by the token header `kid` and verify `iss`, `aud`, `exp`
+and `sub`:
 
 ```js
-import { jwtVerify } from "jose";
+import { createLocalJWKSet, jwtVerify } from "jose";
 
-const { payload } = await jwtVerify(idToken, new TextEncoder().encode(clientSecret), {
+const jwks = createLocalJWKSet(
+  await (await fetch("https://api.rhythmeta.org/oauth/v1/jwks.json")).json(),
+);
+const { payload, protectedHeader } = await jwtVerify(idToken, jwks, {
   issuer: "https://api.rhythmeta.org/oauth/v1",
   audience: clientId,
-  algorithms: ["HS256"],
+  algorithms: ["RS256"],
 });
+// protectedHeader.kid matches the published JWKS entry
 // payload.sub -> stable user id
 // handle, username, username_discriminator, email, email_verified
 // (the last five only when the `profile` scope was granted)
 ```
+
+The signing key rotates by replacing the provider key: a new `kid` appears at
+`jwks_uri` and old id_tokens stay verifiable with a cached old key until they
+expire. `client_secret` is never a signing key and must not be used for
+verification.
 
 Keep `client_secret` on the server. Browser-only applications must exchange tokens
 through their backend.

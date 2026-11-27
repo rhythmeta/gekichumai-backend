@@ -8,9 +8,11 @@ import { buildOpenApiDocument } from "../src/openapi.js";
 import { OAUTH_SCOPES } from "../src/lib/oauth-scopes.js";
 import type { AppEnv } from "../src/types/hono.js";
 import { applyMigrations } from "./support/d1.js";
+import { OIDC_TEST_PRIVATE_JWK } from "./support/oidc-signing-key.js";
 
 const env: Env = parseEnv({
 	JWT_ACCESS_SECRET: "testing-only-secret-with-at-least-32-bytes",
+	OAUTH_ID_TOKEN_PRIVATE_JWK: OIDC_TEST_PRIVATE_JWK,
 	OPAQUE_SERVER_SETUP: "unused",
 	S3_ENDPOINT: "https://example.r2.cloudflarestorage.com",
 	S3_BUCKET: "test",
@@ -140,7 +142,7 @@ describe("OIDC discovery", () => {
 			code_challenge_methods_supported: ["S256"],
 			scopes_supported: [...OAUTH_SCOPES],
 			subject_types_supported: ["public"],
-			id_token_signing_alg_values_supported: ["HS256"],
+			id_token_signing_alg_values_supported: ["RS256"],
 			claims_supported: [
 				"iss",
 				"sub",
@@ -161,13 +163,35 @@ describe("OIDC discovery", () => {
 		});
 	});
 
-	it("publishes an empty JWKS document", async () => {
+	it("publishes the RSA public signing key", async () => {
 		const response = await request("/oauth/v1/jwks.json");
 		expect(response.status).toBe(200);
 		expect(response.headers.get("content-type")).toContain(
 			"application/json",
 		);
-		expect(await json(response)).toEqual({ keys: [] });
+		const jwks = await json<{
+			keys: Array<Record<string, unknown>>;
+		}>(response);
+		expect(jwks.keys).toHaveLength(1);
+		const key = jwks.keys[0]!;
+		expect(key).toMatchObject({
+			kty: "RSA",
+			use: "sig",
+			alg: "RS256",
+			e: "AQAB",
+		});
+		expect(typeof key.kid).toBe("string");
+		expect(typeof key.n).toBe("string");
+		for (const privateParameter of [
+			"d",
+			"p",
+			"q",
+			"dp",
+			"dq",
+			"qi",
+			"oth",
+		])
+			expect(key).not.toHaveProperty(privateParameter);
 	});
 
 	it("allows approved application origins for discovery", async () => {
