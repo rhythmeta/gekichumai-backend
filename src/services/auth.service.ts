@@ -8,6 +8,7 @@ import type { Env } from "../env.js";
 import { randomToken, sha256Hex } from "../lib/crypto.js";
 import { sanitizeUsername } from "../lib/user-handle.js";
 import { isPasswordComplexEnough } from "../lib/auth-validation.js";
+import { sendEmail } from "../lib/email.js";
 import {
   createOpaqueRegistrationResponse,
   finishOpaqueLogin,
@@ -568,24 +569,10 @@ export class AuthService {
       .toString()
       .replaceAll("&", "&amp;")
       .replaceAll('"', "&quot;");
-    try {
-      return (
-        await fetch("https://api.resend.com/emails", {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${this.env.RESEND_API_KEY}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            from: this.env.RESEND_FROM_EMAIL,
-            to: [user.email],
-            subject: `Rhythmeta — ${action}`,
-            html: `<p>${action}</p><p><a href="${escaped}">${action}</a></p><p>If you did not request this email, you can ignore it.</p>`,
-          }),
-        })
-      ).ok;
-    } catch {
-      return false;
-    }
+    return sendEmail(this.env, {
+      to: user.email,
+      subject: `Rhythmeta — ${action}`,
+      html: `<p>${action}</p><p><a href="${escaped}">${action}</a></p><p>If you did not request this email, you can ignore it.</p>`,
+    });
   }
 }

@@ -1,4 +1,4 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { z } from "zod";
 import type { AppEnv } from "../../types/hono.js";
 import { authRequired, adminRequired } from "../../middleware/auth.js";
@@ -10,6 +10,7 @@ import {
 import { RateLimitService } from "../../services/rate-limit.service.js";
 import { OAuthAppService } from "../../services/oauth-app.service.js";
 import { OAuthAuthorizationService } from "../../services/oauth-authorization.service.js";
+import { OAuthReviewNotifierService } from "../../services/oauth-review-notifier.service.js";
 import { isSafeRedirectUri } from "../../lib/oauth-redirect-uri.js";
 
 const ICON_DATA_URL_PATTERN =
@@ -104,6 +105,27 @@ export const latestBackupProfilesQuerySchema = z.object({
 	game: z.enum(["maimaid", "chunithmd"]),
 });
 
+/**
+ * Schedules background work through `waitUntil` when an execution context is
+ * available (Workers). In tests or other contexts it degrades to a detached
+ * promise and never affects the API response.
+ */
+const scheduleBackground = <E extends AppEnv>(
+	c: Context<E>,
+	task: Promise<unknown>,
+): void => {
+	const handled = task.catch((error: unknown) => {
+		console.warn("oauth_background_task_failed", {
+			errorType: error instanceof Error ? error.name : "unknown",
+		});
+	});
+	try {
+		c.executionCtx.waitUntil(handled);
+	} catch {
+		void handled;
+	}
+};
+
 const toAppInput = (body: z.infer<typeof appInputSchema>) => ({
 	name: body.name,
 	description: body.description,
@@ -136,9 +158,11 @@ oauthAccountV1Route.post(
 			limit: 5,
 			windowSeconds: 3600,
 		});
+		const notifier = c.var.resolve(OAuthReviewNotifierService);
 		const app = await c.var
 			.resolve(OAuthAppService)
 			.create(userId, toAppInput(c.req.valid("json")));
+		scheduleBackground(c, notifier.notifyPendingApp(app.id));
 		return ok(c, { app }, 201);
 	},
 );
@@ -149,13 +173,16 @@ oauthAccountV1Route.patch(
 	standardValidator("param", appIdParamSchema, validationHook),
 	standardValidator("json", appInputSchema, validationHook),
 	async (c) => {
-		const app = await c.var
+		const notifier = c.var.resolve(OAuthReviewNotifierService);
+		const { app, submittedForReview } = await c.var
 			.resolve(OAuthAppService)
 			.update(
 				c.get("auth")!.userId,
 				c.req.valid("param").appId,
 				toAppInput(c.req.valid("json")),
 			);
+		if (submittedForReview)
+			scheduleBackground(c, notifier.notifyPendingApp(app.id));
 		return ok(c, { app });
 	},
 );

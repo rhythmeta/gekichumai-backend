@@ -289,7 +289,7 @@ export class OAuthAppService {
 		developerId: string,
 		appId: string,
 		input: OAuthAppInput,
-	): Promise<OAuthApp> {
+	): Promise<{ app: OAuthApp; submittedForReview: boolean }> {
 		const row = await this.owned(developerId, appId);
 		const scopes = normalizeInputScopes(input.scopes);
 		const redirectUris = dedupe(input.redirectUris);
@@ -298,6 +298,10 @@ export class OAuthAppService {
 			!sameStrings(parseStringArray(row.scopes), scopes);
 		const requiresReview = row.status !== "approved" || sensitiveChanged;
 		const nextStatus: OAuthAppStatus = requiresReview ? "pending" : "approved";
+		// Notify administrators only when this edit produces a new pending
+		// submission, not on every edit of an already-pending application.
+		const submittedForReview =
+			nextStatus === "pending" && row.status !== "pending";
 		const now = nowISO();
 		await this.db.run(
 			`UPDATE oauth_apps SET name=?,description=?,websiteUrl=?,iconDataUrl=?,redirectUris=?,scopes=?,status=?,
@@ -319,7 +323,10 @@ export class OAuthAppService {
 			appId,
 			developerId,
 		);
-		return serializeApp(await this.owned(developerId, appId));
+		return {
+			app: serializeApp(await this.owned(developerId, appId)),
+			submittedForReview,
+		};
 	}
 
 	async remove(

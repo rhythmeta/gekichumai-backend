@@ -19,6 +19,7 @@ import { OAuthAppService } from "./services/oauth-app.service.js";
 import { OAuthTokenService } from "./services/oauth-token.service.js";
 import { OAuthAuthorizationService } from "./services/oauth-authorization.service.js";
 import { OAuthDeviceService } from "./services/oauth-device.service.js";
+import { OAuthReviewNotifierService } from "./services/oauth-review-notifier.service.js";
 import { healthRoute } from "./routes/health.route.js";
 import { authV1Route } from "./routes/v1/auth.route.js";
 import { communityV1Route } from "./routes/v1/community.route.js";
@@ -86,6 +87,11 @@ export function services(bindings: AppEnv["Bindings"], game: Game = "maimaid") {
         get(OAuthTokenService),
         get(OAuthAppService),
         get(OAuthAuthorizationService),
+      );
+    if (key === OAuthReviewNotifierService)
+      return new OAuthReviewNotifierService(
+        get(TOKENS.Database),
+        get(TOKENS.Env),
       );
     throw new Error("Unknown service");
   };
