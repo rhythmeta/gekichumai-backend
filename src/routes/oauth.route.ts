@@ -461,6 +461,7 @@ oauthRuntimeRoute.get(
 	"/backup/:game/latest",
 	standardValidator("param", gameParamSchema, validationHook),
 	oauthBearerRequired,
+	oauthBackupReadRateLimit,
 	async (c) => {
 		const context = c.get("oauth");
 		if (!context)

@@ -209,6 +209,61 @@ const WIRE_FIXED64 = 1;
 const WIRE_LENGTH = 2;
 const WIRE_FIXED32 = 5;
 
+/** Bounds the JavaScript object graph produced from an otherwise small protobuf. */
+export const MAX_DECODED_BACKUP_OBJECTS = 50_000;
+export const MAX_DECODED_BACKUP_STRING_BYTES = 8 * 1024 * 1024;
+export const MAX_DECODED_BACKUP_BINARY_BYTES = 8 * 1024 * 1024;
+export const MAX_DECODED_BACKUP_PROFILES = 10_000;
+
+class DecodeBudget {
+	private objects = 0;
+	private stringBytes = 0;
+	private binaryBytes = 0;
+	private totalRepeatedItems = 0;
+	private readonly repeatedItems = new Map<string, number>();
+
+	consumeObject() {
+		this.objects += 1;
+		if (this.objects > MAX_DECODED_BACKUP_OBJECTS)
+			throw new BackupCodecError(
+				"backup_too_large",
+				"Backup contains too many protobuf objects.",
+			);
+	}
+
+	consumeRepeated(kind: string, perKindLimit = MAX_DECODED_BACKUP_OBJECTS) {
+		const count = (this.repeatedItems.get(kind) ?? 0) + 1;
+		this.totalRepeatedItems += 1;
+		if (
+			count > perKindLimit ||
+			this.totalRepeatedItems > MAX_DECODED_BACKUP_OBJECTS
+		)
+			throw new BackupCodecError(
+				"backup_too_large",
+				"Backup contains too many repeated protobuf values.",
+			);
+		this.repeatedItems.set(kind, count);
+	}
+
+	consumeString(byteLength: number) {
+		this.stringBytes += byteLength;
+		if (this.stringBytes > MAX_DECODED_BACKUP_STRING_BYTES)
+			throw new BackupCodecError(
+				"backup_too_large",
+				"Backup contains too much string data.",
+			);
+	}
+
+	consumeBinary(byteLength: number) {
+		this.binaryBytes += byteLength;
+		if (this.binaryBytes > MAX_DECODED_BACKUP_BINARY_BYTES)
+			throw new BackupCodecError(
+				"backup_too_large",
+				"Backup contains too much binary data.",
+			);
+	}
+}
+
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
@@ -380,8 +435,10 @@ class ProtoReader {
 		return this.bytes.subarray(start, stop);
 	}
 
-	string(): string {
-		return textDecoder.decode(this.lengthDelimited());
+	string(budget: DecodeBudget): string {
+		const bytes = this.lengthDelimited();
+		budget.consumeString(bytes.byteLength);
+		return textDecoder.decode(bytes);
 	}
 
 	skip(wire: number) {
@@ -488,7 +545,11 @@ export const emptySnapshot = (): BackupSnapshotJson => ({
 	settings: [],
 });
 
-const decodeProfile = (bytes: Uint8Array): BackupProfileJson => {
+const decodeProfile = (
+	bytes: Uint8Array,
+	budget: DecodeBudget,
+): BackupProfileJson => {
+	budget.consumeObject();
 	const profile = createEmptyProfile();
 	const reader = new ProtoReader(bytes);
 	const unknowns: BackupUnknownField[] = [];
@@ -496,22 +557,24 @@ const decodeProfile = (bytes: Uint8Array): BackupProfileJson => {
 		const { field, wire, start } = reader.tag();
 		switch (field) {
 			case 1:
-				profile.id = reader.string();
+				profile.id = reader.string(budget);
 				break;
 			case 2:
-				profile.name = reader.string();
+				profile.name = reader.string(budget);
 				break;
 			case 3:
-				profile.server = reader.string();
+				profile.server = reader.string(budget);
 				break;
 			case 4: {
 				const avatar = reader.lengthDelimited();
-				if (avatar.length > 0)
+					if (avatar.length > 0) {
+						budget.consumeBinary(avatar.length);
 					attachHiddenBytes(profile, AVATAR_BYTES, avatar.slice());
+					}
 				break;
 			}
 			case 5:
-				profile.avatarUrl = reader.string();
+				profile.avatarUrl = reader.string(budget);
 				break;
 			case 6:
 				profile.active = reader.boolean();
@@ -520,13 +583,13 @@ const decodeProfile = (bytes: Uint8Array): BackupProfileJson => {
 				profile.createdAt = reader.int64();
 				break;
 			case 8:
-				profile.dfUsername = reader.string();
+				profile.dfUsername = reader.string(budget);
 				break;
 			case 9:
 				profile.playerRating = reader.int32();
 				break;
 			case 10:
-				profile.plate = reader.string();
+				profile.plate = reader.string(budget);
 				break;
 			case 11:
 				profile.lastImportDf = reader.int64();
@@ -547,20 +610,24 @@ const decodeProfile = (bytes: Uint8Array): BackupProfileJson => {
 				profile.b15RecLimit = reader.int32();
 				break;
 			case 17:
-				profile.title = reader.string();
+				profile.title = reader.string(budget);
 				break;
 			case 18: {
 				const binding = reader.lengthDelimited();
-				if (binding.length > 0)
+					if (binding.length > 0) {
+						budget.consumeBinary(binding.length);
 					attachHiddenBytes(
 						profile,
 						SGWCMAID_BINDING,
 						binding.slice(),
 					);
+					}
 				break;
 			}
 			default:
 				reader.skip(wire);
+					budget.consumeRepeated("unknownFields");
+					budget.consumeObject();
 				unknowns.push({
 					field,
 					wire,
@@ -572,7 +639,11 @@ const decodeProfile = (bytes: Uint8Array): BackupProfileJson => {
 	return profile;
 };
 
-const decodeScore = (bytes: Uint8Array): BackupScoreJson => {
+const decodeScore = (
+	bytes: Uint8Array,
+	budget: DecodeBudget,
+): BackupScoreJson => {
+	budget.consumeObject();
 	const score = createEmptyScore();
 	const reader = new ProtoReader(bytes);
 	const unknowns: BackupUnknownField[] = [];
@@ -580,25 +651,25 @@ const decodeScore = (bytes: Uint8Array): BackupScoreJson => {
 		const { field, wire, start } = reader.tag();
 		switch (field) {
 			case 1:
-				score.profileId = reader.string();
+				score.profileId = reader.string(budget);
 				break;
 			case 2:
-				score.chartKey = reader.string();
+				score.chartKey = reader.string(budget);
 				break;
 			case 3:
 				score.achievement = reader.double();
 				break;
 			case 4:
-				score.rank = reader.string();
+				score.rank = reader.string(budget);
 				break;
 			case 5:
 				score.dxScore = reader.int32();
 				break;
 			case 6:
-				score.fc = reader.string();
+				score.fc = reader.string(budget);
 				break;
 			case 7:
-				score.fs = reader.string();
+				score.fs = reader.string(budget);
 				break;
 			case 8:
 				score.achievedAt = reader.int64();
@@ -607,13 +678,15 @@ const decodeScore = (bytes: Uint8Array): BackupScoreJson => {
 				score.score = reader.int32();
 				break;
 			case 10:
-				score.clear = reader.string();
+				score.clear = reader.string(budget);
 				break;
 			case 11:
-				score.songId = reader.string();
+				score.songId = reader.string(budget);
 				break;
 			default:
 				reader.skip(wire);
+				budget.consumeRepeated("unknownFields");
+				budget.consumeObject();
 				unknowns.push({
 					field,
 					wire,
@@ -625,17 +698,23 @@ const decodeScore = (bytes: Uint8Array): BackupScoreJson => {
 	return score;
 };
 
-const decodePlayRecord = (bytes: Uint8Array): BackupPlayRecordJson => {
+const decodePlayRecord = (
+	bytes: Uint8Array,
+	budget: DecodeBudget,
+): BackupPlayRecordJson => {
+	budget.consumeObject();
 	const record = createEmptyPlayRecord();
 	const reader = new ProtoReader(bytes);
 	const unknowns: BackupUnknownField[] = [];
 	while (!reader.done) {
 		const { field, wire, start } = reader.tag();
-		if (field === 1) record.id = reader.string();
+		if (field === 1) record.id = reader.string(budget);
 		else if (field === 2)
-			record.result = decodeScore(reader.lengthDelimited());
+			record.result = decodeScore(reader.lengthDelimited(), budget);
 		else {
 			reader.skip(wire);
+			budget.consumeRepeated("unknownFields");
+			budget.consumeObject();
 			unknowns.push({ field, wire, bytes: reader.sliceFrom(start) });
 		}
 	}
@@ -643,7 +722,11 @@ const decodePlayRecord = (bytes: Uint8Array): BackupPlayRecordJson => {
 	return record;
 };
 
-const decodeCollection = (bytes: Uint8Array): BackupCollectionJson => {
+const decodeCollection = (
+	bytes: Uint8Array,
+	budget: DecodeBudget,
+): BackupCollectionJson => {
+	budget.consumeObject();
 	const collection = createEmptyCollection();
 	const reader = new ProtoReader(bytes);
 	const unknowns: BackupUnknownField[] = [];
@@ -651,10 +734,10 @@ const decodeCollection = (bytes: Uint8Array): BackupCollectionJson => {
 		const { field, wire, start } = reader.tag();
 		switch (field) {
 			case 1:
-				collection.id = reader.string();
+				collection.id = reader.string(budget);
 				break;
 			case 2:
-				collection.name = reader.string();
+				collection.name = reader.string(budget);
 				break;
 			case 3:
 				collection.sortIndex = reader.int32();
@@ -667,6 +750,8 @@ const decodeCollection = (bytes: Uint8Array): BackupCollectionJson => {
 				break;
 			default:
 				reader.skip(wire);
+				budget.consumeRepeated("unknownFields");
+				budget.consumeObject();
 				unknowns.push({
 					field,
 					wire,
@@ -678,7 +763,11 @@ const decodeCollection = (bytes: Uint8Array): BackupCollectionJson => {
 	return collection;
 };
 
-const decodeCollectionItem = (bytes: Uint8Array): BackupCollectionItemJson => {
+const decodeCollectionItem = (
+	bytes: Uint8Array,
+	budget: DecodeBudget,
+): BackupCollectionItemJson => {
+	budget.consumeObject();
 	const item = createEmptyCollectionItem();
 	const reader = new ProtoReader(bytes);
 	const unknowns: BackupUnknownField[] = [];
@@ -686,19 +775,19 @@ const decodeCollectionItem = (bytes: Uint8Array): BackupCollectionItemJson => {
 		const { field, wire, start } = reader.tag();
 		switch (field) {
 			case 1:
-				item.id = reader.string();
+				item.id = reader.string(budget);
 				break;
 			case 2:
-				item.collectionId = reader.string();
+				item.collectionId = reader.string(budget);
 				break;
 			case 3:
-				item.songId = reader.string();
+				item.songId = reader.string(budget);
 				break;
 			case 4:
-				item.chartType = reader.string();
+				item.chartType = reader.string(budget);
 				break;
 			case 5:
-				item.difficulty = reader.string();
+				item.difficulty = reader.string(budget);
 				break;
 			case 6:
 				item.position = reader.int32();
@@ -711,6 +800,8 @@ const decodeCollectionItem = (bytes: Uint8Array): BackupCollectionItemJson => {
 				break;
 			default:
 				reader.skip(wire);
+				budget.consumeRepeated("unknownFields");
+				budget.consumeObject();
 				unknowns.push({
 					field,
 					wire,
@@ -722,7 +813,11 @@ const decodeCollectionItem = (bytes: Uint8Array): BackupCollectionItemJson => {
 	return item;
 };
 
-const decodeSetting = (bytes: Uint8Array): BackupSettingJson => {
+const decodeSetting = (
+	bytes: Uint8Array,
+	budget: DecodeBudget,
+): BackupSettingJson => {
+	budget.consumeObject();
 	const setting = createEmptySetting();
 	const reader = new ProtoReader(bytes);
 	const unknowns: BackupUnknownField[] = [];
@@ -730,13 +825,13 @@ const decodeSetting = (bytes: Uint8Array): BackupSettingJson => {
 		const { field, wire, start } = reader.tag();
 		switch (field) {
 			case 1:
-				setting.key = reader.string();
+				setting.key = reader.string(budget);
 				break;
 			case 2:
-				setting.kind = reader.string();
+				setting.kind = reader.string(budget);
 				break;
 			case 3:
-				setting.stringValue = reader.string();
+				setting.stringValue = reader.string(budget);
 				break;
 			case 4:
 				setting.integerValue = reader.int64();
@@ -748,16 +843,21 @@ const decodeSetting = (bytes: Uint8Array): BackupSettingJson => {
 				setting.boolValue = reader.boolean();
 				break;
 			case 7:
-				setting.stringValues.push(reader.string());
+				budget.consumeRepeated("setting.stringValues");
+				setting.stringValues.push(reader.string(budget));
 				break;
 			case 8: {
 				const value = reader.lengthDelimited();
-				if (value.length > 0)
+				if (value.length > 0) {
+					budget.consumeBinary(value.length);
 					attachHiddenBytes(setting, SETTING_BYTES, value.slice());
+				}
 				break;
 			}
 			default:
 				reader.skip(wire);
+				budget.consumeRepeated("unknownFields");
+				budget.consumeObject();
 				unknowns.push({
 					field,
 					wire,
@@ -771,6 +871,8 @@ const decodeSetting = (bytes: Uint8Array): BackupSettingJson => {
 
 /** Decodes an uncompressed `Snapshot` protobuf message. */
 export const decodeSnapshot = (bytes: Uint8Array): BackupSnapshotJson => {
+	const budget = new DecodeBudget();
+	budget.consumeObject();
 	const snapshot = emptySnapshot();
 	const reader = new ProtoReader(bytes);
 	const unknowns: BackupUnknownField[] = [];
@@ -778,49 +880,60 @@ export const decodeSnapshot = (bytes: Uint8Array): BackupSnapshotJson => {
 		const { field, wire, start } = reader.tag();
 		switch (field) {
 			case 1:
-				snapshot.magic = reader.string();
+				snapshot.magic = reader.string(budget);
 				break;
 			case 2:
 				snapshot.formatVersion = reader.uint32();
 				break;
 			case 3:
-				snapshot.game = reader.string();
+				snapshot.game = reader.string(budget);
 				break;
 			case 4:
 				snapshot.createdAt = reader.int64();
 				break;
 			case 5:
-				snapshot.clientVersion = reader.string();
+				snapshot.clientVersion = reader.string(budget);
 				break;
 			case 6:
-				snapshot.profiles.push(decodeProfile(reader.lengthDelimited()));
+				budget.consumeRepeated("profiles", MAX_DECODED_BACKUP_PROFILES);
+				snapshot.profiles.push(
+					decodeProfile(reader.lengthDelimited(), budget),
+				);
 				break;
 			case 7:
-				snapshot.scores.push(decodeScore(reader.lengthDelimited()));
+				budget.consumeRepeated("scores");
+				snapshot.scores.push(decodeScore(reader.lengthDelimited(), budget));
 				break;
 			case 8:
+				budget.consumeRepeated("playRecords");
 				snapshot.playRecords.push(
-					decodePlayRecord(reader.lengthDelimited()),
+					decodePlayRecord(reader.lengthDelimited(), budget),
 				);
 				break;
 			case 9:
+				budget.consumeRepeated("collections");
 				snapshot.collections.push(
-					decodeCollection(reader.lengthDelimited()),
+					decodeCollection(reader.lengthDelimited(), budget),
 				);
 				break;
 			case 10:
+				budget.consumeRepeated("collectionItems");
 				snapshot.collectionItems.push(
-					decodeCollectionItem(reader.lengthDelimited()),
+					decodeCollectionItem(reader.lengthDelimited(), budget),
 				);
 				break;
 			case 11:
-				snapshot.favoriteSongIds.push(reader.string());
+				budget.consumeRepeated("favoriteSongIds");
+				snapshot.favoriteSongIds.push(reader.string(budget));
 				break;
 			case 12:
-				snapshot.settings.push(decodeSetting(reader.lengthDelimited()));
+				budget.consumeRepeated("settings", 10_000);
+				snapshot.settings.push(decodeSetting(reader.lengthDelimited(), budget));
 				break;
 			default:
 				reader.skip(wire);
+				budget.consumeRepeated("unknownFields");
+				budget.consumeObject();
 				unknowns.push({
 					field,
 					wire,

@@ -182,8 +182,7 @@ export class BackupService {
       userId,
       game,
     );
-    if (!row)
-      throw new AppError(404, "backup_not_found", "Backup not found.");
+    if (!row) throw new AppError(404, "backup_not_found", "Backup not found.");
     return row;
   }
 
@@ -330,7 +329,7 @@ export class BackupService {
     }
   }
   async delete(userId: string, game: Game, id: string) {
-    await this.owned(userId, game, id);
+    const row = await this.owned(userId, game, id);
     const result = await this.db.run(
       "UPDATE backups SET state='deleting' WHERE id=? AND userId=? AND game=? AND state<>'committing'",
       id,
@@ -339,9 +338,19 @@ export class BackupService {
     );
     if (!result.meta.changes)
       throw new AppError(409, "backup_busy", "Wait for the upload to finish.");
-    await this.cleanup();
+    await this.deleteMarked(row);
     return { deleted: true };
   }
+
+  private async deleteMarked(row: Backup) {
+    await this.storage.delete(row.objectKey);
+    await this.storage.delete(row.uploadKey);
+    await this.db.run(
+      "DELETE FROM backups WHERE id=? AND state='deleting'",
+      row.id,
+    );
+  }
+
   async cleanup() {
     const expired = new Date(Date.now() - 86400_000).toISOString();
     await this.db.run(
@@ -353,12 +362,7 @@ export class BackupService {
       "SELECT * FROM backups WHERE state='deleting' ORDER BY createdAt LIMIT 50",
     );
     for (const row of rows) {
-      await this.storage.delete(row.objectKey);
-      await this.storage.delete(row.uploadKey);
-      await this.db.run(
-        "DELETE FROM backups WHERE id=? AND state='deleting'",
-        row.id,
-      );
+      await this.deleteMarked(row);
     }
   }
 }
@@ -387,7 +391,10 @@ const sniffImageContentType = (bytes: Uint8Array): string => {
   )
     return "image/webp";
   const head = Buffer.from(bytes.subarray(0, 256)).toString("utf8").trim();
-  if (head.startsWith("<svg") || (head.startsWith("<?xml") && head.includes("<svg")))
+  if (
+    head.startsWith("<svg") ||
+    (head.startsWith("<?xml") && head.includes("<svg"))
+  )
     return "image/svg+xml";
   return "application/octet-stream";
 };

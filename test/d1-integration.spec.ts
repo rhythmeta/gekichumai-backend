@@ -4,7 +4,10 @@ import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { Database } from "../src/db/database.js";
 import { AuthService } from "../src/services/auth.service.js";
 import { JwtService } from "../src/services/jwt.service.js";
-import { CommunityAliasService } from "../src/services/community-alias.service.js";
+import {
+  CommunityAliasService,
+  beijingLocalDate,
+} from "../src/services/community-alias.service.js";
 import { BackupService } from "../src/services/backup.service.js";
 import { StorageService } from "../src/services/storage.service.js";
 import { parseEnv } from "../src/env.js";
@@ -208,13 +211,48 @@ describe("D1 community", () => {
       service.rollCycle(),
     ]);
     expect(results.reduce((n, r) => n + r.settledCount, 0)).toBe(1);
-    expect(await service.approvedSync(null, 10)).toHaveLength(1);
+    expect((await service.approvedSync(null, 10)).rows).toHaveLength(1);
     expect(
       await new CommunityAliasService(db, env, "chunithmd").approvedSync(
         null,
         10,
       ),
-    ).toHaveLength(0);
+    ).toMatchObject({ rows: [], complete: true, nextCursor: null });
+  });
+
+  it("uses the Beijing day and pages aliases without dropping tombstones", async () => {
+    expect(beijingLocalDate(new Date("2026-11-28T15:59:00.000Z"))).toBe(
+      "2026-11-28",
+    );
+    expect(beijingLocalDate(new Date("2026-11-28T16:00:00.000Z"))).toBe(
+      "2026-11-29",
+    );
+
+    const now = new Date().toISOString();
+    for (let i = 0; i < 3; i++) {
+      await db.run(
+        "INSERT INTO aliases(id,game,songIdentifier,aliasText,aliasNorm,source,status,createdAt,updatedAt) VALUES(?, 'maimaid', ?, ?, ?, 'community', ?, ?, ?)",
+        crypto.randomUUID(),
+        `song-${i}`,
+        `alias-${i}`,
+        `alias-${i}`,
+        i === 1 ? "rejected" : "approved",
+        now,
+        now,
+      );
+    }
+    const service = new CommunityAliasService(db, env, "maimaid");
+    const first = await service.approvedSync(null, 2);
+    expect(first.rows).toHaveLength(2);
+    expect(first.complete).toBe(false);
+    expect(first.nextCursor).toBeTruthy();
+    const second = await service.approvedSync(null, 2, first.nextCursor!);
+    expect(second.rows).toHaveLength(1);
+    expect(second.complete).toBe(true);
+    expect(second.nextCursor).toBeNull();
+    expect([...first.rows, ...second.rows].map((row) => row.status)).toContain(
+      "rejected",
+    );
   });
 });
 describe("R2 backup commit", () => {
@@ -278,11 +316,11 @@ describe("revocation and failed commits", () => {
     );
     const service = new CommunityAliasService(db, env, "maimaid");
     await service.adminSetStatus(id, "rejected");
-    expect(await service.approvedSync(new Date(), 1)).toEqual([
+    expect((await service.approvedSync(new Date("2020-01-01"), 1)).rows).toEqual([
       expect.objectContaining({ candidateId: id, status: "rejected" }),
     ]);
     await service.adminSetStatus(id, "approved");
-    expect(await service.approvedSync(null, 1)).toEqual([
+    expect((await service.approvedSync(null, 1)).rows).toEqual([
       expect.objectContaining({ candidateId: id, status: "approved" }),
     ]);
   });

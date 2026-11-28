@@ -150,11 +150,16 @@ curl https://api.rhythmeta.org/oauth/v1/userinfo \
   "sub": "user-uuid",
   "handle": "Shiko#1234",
   "username": "Shiko",
+  "username_discriminator": "1234",
   "usernameDiscriminator": "1234",
   "email": "user@example.com",
+  "email_verified": true,
   "emailVerified": true
 }
 ```
+
+`username_discriminator` 和 `email_verified` 使用 OIDC claim 标准名称；为兼容
+已有客户端，暂时也会返回 camelCase 字段。
 
 无 `profile` scope 时只返回 `sub`。access token 是 bearer token，建议按不透明令牌使用。
 

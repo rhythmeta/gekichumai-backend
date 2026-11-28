@@ -72,6 +72,7 @@ type AccessRow = OAuthAuthorizationRow & {
 	clientId: string;
 	appStatus: OAuthAppStatus;
 	appName: string;
+	appScopes: string;
 	userStatus: string;
 	userAuthVersion: number;
 	userEmail: string;
@@ -237,6 +238,7 @@ export class OAuthTokenService {
 
 		const row = await this.db.get<AccessRow>(
 			`SELECT a.*, app.clientId AS clientId, app.status AS appStatus, app.name AS appName,
+			app.scopes AS appScopes,
 			u.status AS userStatus, u.authVersion AS userAuthVersion, u.email AS userEmail
 			FROM oauth_authorizations a
 			JOIN oauth_apps app ON app.id = a.appId
@@ -258,7 +260,13 @@ export class OAuthTokenService {
 		const authorizedScopes = normalizeStoredScopes(
 			parseStringArray(row.scopes),
 		);
-		if (!tokenScopes.every((scope) => authorizedScopes.includes(scope)))
+		const appScopes = normalizeStoredScopes(parseStringArray(row.appScopes));
+		if (
+			!tokenScopes.every(
+				(scope) =>
+					authorizedScopes.includes(scope) && appScopes.includes(scope),
+			)
+		)
 			throw invalidToken("The token scope exceeds the authorization.");
 
 		return {
@@ -427,8 +435,11 @@ export class OAuthTokenService {
 			throw invalidGrant("The authorization was revoked.");
 		const user = await this.requireActiveUser(row.userId);
 		const scopes = this.intersectScopes(
-			parseStringArray(row.scopes),
-			parseStringArray(authorization.scopes),
+			this.intersectScopes(
+				parseStringArray(row.scopes),
+				parseStringArray(authorization.scopes),
+			),
+			parseStringArray(app.scopes),
 		);
 		if (!scopes.length) throw invalidGrant("The authorization was revoked.");
 
@@ -483,8 +494,11 @@ export class OAuthTokenService {
 		const user = await this.requireActiveUser(row.userId);
 
 		const authorizedScopes = this.intersectScopes(
-			parseStringArray(row.scopes),
-			parseStringArray(authorization.scopes),
+			this.intersectScopes(
+				parseStringArray(row.scopes),
+				parseStringArray(authorization.scopes),
+			),
+			parseStringArray(app.scopes),
 		);
 		const requestedScopes = input.scope
 			? normalizeScopes(parseScopeString(input.scope))

@@ -17,6 +17,10 @@ import { Database } from "../src/db/database.js";
 import { createApp } from "../src/app.js";
 import { parseEnv, type Env } from "../src/env.js";
 import { JwtService } from "../src/services/jwt.service.js";
+import { OAuthAppService } from "../src/services/oauth-app.service.js";
+import { OAuthAuthorizationService } from "../src/services/oauth-authorization.service.js";
+import { OAuthTokenService } from "../src/services/oauth-token.service.js";
+import { StorageService } from "../src/services/storage.service.js";
 import { applyMigrations, clearTables } from "./support/d1.js";
 import {
 	AVATAR_BYTES,
@@ -1510,8 +1514,10 @@ describe("OAuth consent and token exchange", () => {
 			sub: user.id,
 			handle: `${user.username}#${user.discriminator}`,
 			username: user.username,
+			username_discriminator: user.discriminator,
 			usernameDiscriminator: user.discriminator,
 			email: user.email,
+			email_verified: true,
 			emailVerified: true,
 		});
 
@@ -1543,6 +1549,57 @@ describe("OAuth consent and token exchange", () => {
 		});
 		expect(response.status).toBe(401);
 		expect((await errorBody(response)).error).toBe("invalid_token");
+	});
+
+	it("applies the current approved app scopes to existing grants", async () => {
+		const developer = await createUser();
+		const admin = await createUser({ isAdmin: true });
+		const user = await createUser();
+		const record = await createApprovedApp(developer, admin);
+		const oldScopes = ["openid", "profile", "backup.read.maimaid"];
+		const oldTokens = await obtainTokens(user, record, { scopes: oldScopes });
+		const oldCode = await authorizeCode(user, record, { scopes: oldScopes });
+		const device = await startDeviceOk(record, oldScopes.join(" "));
+		expect(
+			(
+				await authorizeDevice(user, {
+					userCode: device.user_code,
+					decision: "approve",
+				})
+			).status,
+		).toBe(200);
+
+		const update = await api("PATCH", `/auth/v1/oauth/apps/${record.id}`, {
+			token: developer.token,
+			json: { ...APP_INPUT, scopes: ["openid"] },
+		});
+		expect(update.status).toBe(200);
+		expect((await json<{ app: OAuthApp }>(update)).app.status).toBe("pending");
+		expect((await approveApp(admin, record.id)).status).toBe(200);
+
+		const oldAccess = await api("GET", "/oauth/v1/userinfo", {
+			token: oldTokens.access_token,
+		});
+		expect(oldAccess.status).toBe(401);
+		expect((await errorBody(oldAccess)).error).toBe("invalid_token");
+
+		const refreshed = await refreshTokens(record, oldTokens.refresh_token);
+		expect(refreshed.status).toBe(200);
+		expect((await json<OAuthTokenResponse>(refreshed)).scope).toBe("openid");
+
+		const codeResponse = await exchangeCode(
+			record,
+			oldCode.code,
+			oldCode.verifier,
+		);
+		expect(codeResponse.status).toBe(200);
+		expect((await json<OAuthTokenResponse>(codeResponse)).scope).toBe("openid");
+
+		const deviceResponse = await pollDevice(record, device.device_code);
+		expect(deviceResponse.status).toBe(200);
+		expect((await json<OAuthTokenResponse>(deviceResponse)).scope).toBe(
+			"openid",
+		);
 	});
 });
 
@@ -1827,6 +1884,62 @@ describe("OAuth backup access", () => {
 		expect(invalidGame.status).toBe(400);
 	});
 
+	it("shares the backup read limit with full snapshot reads", async () => {
+		const developer = await createUser();
+		const admin = await createUser({ isAdmin: true });
+		const user = await createUser();
+		const record = await createApprovedApp(developer, admin);
+		await seedBackup(user.id, "maimaid", buildSnapshot());
+		const tokens = await obtainTokens(user, record, {
+			scopes: ["openid", "backup.read.maimaid"],
+		});
+		const authorizationResponse = await api(
+			"GET",
+			"/auth/v1/oauth/authorizations",
+			{ token: user.token },
+		);
+		const authorizationId = (
+			await json<{ authorizations: OAuthAuthorization[] }>(
+				authorizationResponse,
+			)
+		).authorizations[0]!.id;
+		const keyHash = Buffer.from(
+			await crypto.subtle.digest(
+				"SHA-256",
+				new TextEncoder().encode(authorizationId),
+			),
+		).toString("hex");
+		const windowMs = 3600 * 1000;
+		const windowStart = Math.floor(Date.now() / windowMs) * windowMs;
+		await db.run(
+			"INSERT INTO rate_limit_counters(bucket,keyHash,windowStart,windowEnd,count) VALUES('oauth.backup.read',?,?,?,299)",
+			keyHash,
+			windowStart,
+			windowStart + windowMs,
+		);
+
+		const lastAllowed = await api(
+			"GET",
+			"/oauth/v1/backup/maimaid/latest",
+			{ token: tokens.access_token },
+		);
+		expect(lastAllowed.status).toBe(200);
+		const fullSnapshotLimited = await api(
+			"GET",
+			"/oauth/v1/backup/maimaid/latest",
+			{ token: tokens.access_token },
+		);
+		expect(fullSnapshotLimited.status).toBe(429);
+		expect((await errorBody(fullSnapshotLimited)).code).toBe("rate_limited");
+		const summaryLimited = await api(
+			"GET",
+			"/oauth/v1/backup/maimaid/latest/summary",
+			{ token: tokens.access_token },
+		);
+		expect(summaryLimited.status).toBe(429);
+		expect((await errorBody(summaryLimited)).code).toBe("rate_limited");
+	});
+
 	it("writes a merged backup, keeps unauthorized profiles and prunes old snapshots", async () => {
 		const developer = await createUser();
 		const admin = await createUser({ isAdmin: true });
@@ -1966,6 +2079,75 @@ describe("OAuth backup access", () => {
 		});
 		expect(forbidden.status).toBe(403);
 		expect((await errorBody(forbidden)).error).toBe("insufficient_scope");
+	});
+
+	it("allows only one concurrent OAuth write against a backup baseline", async () => {
+		const developer = await createUser();
+		const admin = await createUser({ isAdmin: true });
+		const user = await createUser();
+		const record = await createApprovedApp(developer, admin);
+		const seeded = await seedBackup(user.id, "maimaid", buildSnapshot());
+		const tokenResponse = await obtainTokens(user, record, {
+			scopes: ["openid", "backup.write.maimaid"],
+		});
+		const tokens = new OAuthTokenService(db, env);
+		const context = await tokens.authenticate(tokenResponse.access_token);
+		const storage = new StorageService(env, bucket);
+		const readObject = storage.getBytes.bind(storage);
+		let waitingReaders = 0;
+		let releaseReaders!: () => void;
+		const bothReadersReady = new Promise<void>((resolve) => {
+			releaseReaders = resolve;
+		});
+		storage.getBytes = async (key) => {
+			if (key === seeded.objectKey && waitingReaders < 2) {
+				waitingReaders += 1;
+				if (waitingReaders === 2) releaseReaders();
+				await bothReadersReady;
+			}
+			return readObject(key);
+		};
+		const authorizations = new OAuthAuthorizationService(
+			db,
+			env,
+			storage,
+			new OAuthAppService(db),
+			tokens,
+		);
+		const writes = await Promise.allSettled([
+			authorizations.writeLatestBackup(
+				{ ...context },
+				"maimaid",
+				{
+					baseBackupId: seeded.id,
+					profiles: [{ id: "profile-a", name: "First writer" }],
+				},
+			),
+			authorizations.writeLatestBackup(
+				{ ...context },
+				"maimaid",
+				{
+					baseBackupId: seeded.id,
+					profiles: [{ id: "profile-a", name: "Second writer" }],
+				},
+			),
+		]);
+		const succeeded = writes.filter((result) => result.status === "fulfilled");
+		const failed = writes.filter((result) => result.status === "rejected");
+		expect(succeeded).toHaveLength(1);
+		expect(failed).toHaveLength(1);
+		if (failed[0]?.status === "rejected") {
+			expect(failed[0].reason).toMatchObject({
+				status: 409,
+				code: "backup_conflict",
+			});
+		}
+		expect(
+			await db.get<{ n: number }>(
+				"SELECT COUNT(*) AS n FROM backups WHERE userId=? AND game='maimaid' AND state='ready'",
+				user.id,
+			),
+		).toEqual({ n: 2 });
 	});
 
 	it("enforces profile restrictions on writes", async () => {
@@ -2134,6 +2316,13 @@ describe("OAuth request limits", () => {
 		);
 		const stored = await loadStoredSnapshot(String(backup.id));
 		expect(stored.profiles[0]!.title).toHaveLength(bigTitle.length);
+
+		const oversized = await putBackup(tokens.access_token, {
+			baseBackupId: String(backup.id),
+			profiles: [{ id: "profile-a", name: "x".repeat(17 * 1024 * 1024) }],
+		});
+		expect(oversized.status).toBe(413);
+		expect((await errorBody(oversized)).code).toBe("backup_too_large");
 
 		const limited = await api("POST", "/auth/v1/oauth/apps", {
 			token: user.token,

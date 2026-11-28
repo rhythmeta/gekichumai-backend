@@ -14,8 +14,6 @@ import { RateLimitService } from "../../services/rate-limit.service.js";
 export const submitSchema = z.object({
   songIdentifier: z.string().min(1),
   aliasText: z.string().min(1).max(64),
-  deviceLocalDate: z.string().default(new Date().toISOString().slice(0, 10)),
-  tzOffsetMinutes: z.number().int().default(0),
 });
 
 export const voteSchema = z.object({
@@ -56,9 +54,7 @@ export const myCandidatesQuerySchema = z.object({
     }),
 });
 
-export const dailyCountQuerySchema = z.object({
-  localDate: z.string().default(new Date().toISOString().slice(0, 10)),
-});
+export const dailyCountQuerySchema = z.object({});
 
 export const approvedSyncQuerySchema = z.object({
   since: z
@@ -77,8 +73,9 @@ export const approvedSyncQuerySchema = z.object({
     .transform((value) => {
       const parsed = Number(value ?? 1000);
       if (!Number.isFinite(parsed)) return 1000;
-      return Math.max(1, Math.trunc(parsed));
+      return Math.min(200, Math.max(1, Math.trunc(parsed)));
     }),
+  cursor: z.string().min(1).max(256).optional(),
 });
 
 const candidateVoteParamSchema = createCustomMethodParamSchema(
@@ -154,8 +151,6 @@ communityV1Route.post(
       isAdmin: auth.isAdmin,
       songIdentifier: body.songIdentifier,
       aliasText: body.aliasText,
-      deviceLocalDate: body.deviceLocalDate,
-      tzOffsetMinutes: body.tzOffsetMinutes,
     });
     return ok(c, result);
   },
@@ -216,12 +211,8 @@ communityV1Route.get(
         401,
       );
     }
-    const query = c.req.valid("query");
-    const count = await communityAliasService.fetchMyDailyCount(
-      auth.userId,
-      query.localDate,
-    );
-    return ok(c, { count });
+    const count = await communityAliasService.fetchMyDailyCount(auth.userId);
+    return ok(c, { count, remaining: Math.max(0, 5 - count) });
   },
 );
 
@@ -261,10 +252,11 @@ communityV1Route.get(
       key: resolveClientIp(c),
     });
     const query = c.req.valid("query");
-    const rows = await communityAliasService.approvedSync(
+    const page = await communityAliasService.approvedSync(
       query.since,
       query.limit,
+      query.cursor,
     );
-    return ok(c, { rows, complete: true });
+    return ok(c, page);
   },
 );

@@ -165,11 +165,16 @@ curl https://api.rhythmeta.org/oauth/v1/userinfo \
   "sub": "user-uuid",
   "handle": "Shiko#1234",
   "username": "Shiko",
+  "username_discriminator": "1234",
   "usernameDiscriminator": "1234",
   "email": "user@example.com",
+  "email_verified": true,
   "emailVerified": true
 }
 ```
+
+`username_discriminator` and `email_verified` use the OIDC claim names. The
+camelCase fields are retained as compatibility aliases for existing clients.
 
 Only `sub` is returned without the `profile` scope. The access token is a bearer
 token; treat it as opaque unless you need its claims.

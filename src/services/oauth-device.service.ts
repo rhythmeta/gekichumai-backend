@@ -499,8 +499,11 @@ export class OAuthDeviceService {
 			throw invalidGrant("The authorization was revoked.");
 		const user: User = await this.tokens.requireActiveUser(row.userId);
 		const scopes = this.tokens.intersectScopes(
-			parseStringArray(row.scopes),
-			parseStringArray(authorization.scopes),
+			this.tokens.intersectScopes(
+				parseStringArray(row.scopes),
+				parseStringArray(authorization.scopes),
+			),
+			parseStringArray(app.scopes),
 		);
 		if (scopes.length === 0)
 			throw invalidGrant("The authorization was revoked.");

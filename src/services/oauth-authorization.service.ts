@@ -122,8 +122,12 @@ export type OAuthUserInfo = {
 	sub: string;
 	handle?: string;
 	username?: string;
+	username_discriminator?: string;
+	/** @deprecated Use the OIDC-standard `username_discriminator` claim. */
 	usernameDiscriminator?: string;
 	email?: string;
+	email_verified?: boolean;
+	/** @deprecated Use the OIDC-standard `email_verified` claim. */
 	emailVerified?: boolean;
 };
 
@@ -697,8 +701,10 @@ export class OAuthAuthorizationService {
 			sub: user.id,
 			handle: buildHandle(user.username, user.usernameDiscriminator),
 			username: user.username,
+			username_discriminator: user.usernameDiscriminator,
 			usernameDiscriminator: user.usernameDiscriminator,
 			email: user.email,
+			email_verified: Boolean(user.emailVerifiedAt),
 			emailVerified: Boolean(user.emailVerifiedAt),
 		};
 	}
@@ -1000,11 +1006,28 @@ export class OAuthAuthorizationService {
 			// from the baseline and is never exposed or writable via OAuth.
 		}
 		const encoded = encodeSnapshot(snapshot);
+		if (encoded.length > MAX_UNCOMPRESSED_BACKUP_BYTES)
+			throw new AppError(
+				413,
+				"backup_too_large",
+				"Backup is too large to process.",
+			);
 		const compressed = await gzipBytes(encoded);
 		if (compressed.length > MAX_BACKUP_OBJECT_BYTES)
 			throw new AppError(413, "backup_too_large", "Backup is too large.");
 		const sha256 = await sha256HexBytes(compressed);
 		const now = nowISO();
+		const previousCommittedAt = latest.row.committedAt
+			? Date.parse(latest.row.committedAt)
+			: Number.NaN;
+		const committedAt = new Date(
+			Math.max(
+				Date.now(),
+				Number.isFinite(previousCommittedAt)
+					? previousCommittedAt + 1
+					: Date.now(),
+			),
+		).toISOString();
 		const id = crypto.randomUUID();
 		const objectKey = `backups/${game}/${crypto.randomUUID()}.pb.gz`;
 		const uploadKey = `backup-uploads/${crypto.randomUUID()}`;
@@ -1012,9 +1035,14 @@ export class OAuthAuthorizationService {
 		const deviceName = `OAuth: ${context.appName}`.slice(0, 128);
 		const clientVersion = latest.snapshot.clientVersion || "oauth";
 		const profileCount = snapshot.profiles.length;
-		await this.db.run(
+		const inserted = await this.db.run(
 			`INSERT INTO backups(id,userId,game,objectKey,uploadKey,state,formatVersion,size,uncompressedSize,sha256,deviceName,clientVersion,profileCount,createdAt,committedAt)
-			VALUES(?,?,?,?,?,'ready',?,?,?,?,?,?,?,?,?)`,
+			SELECT ?,?,?,?,?,'ready',?,?,?,?,?,?,?,?,?
+			WHERE (
+				SELECT id FROM backups
+				WHERE userId=? AND game=? AND state='ready'
+				ORDER BY committedAt DESC, id DESC LIMIT 1
+			)=?`,
 			id,
 			context.userId,
 			game,
@@ -1028,8 +1056,19 @@ export class OAuthAuthorizationService {
 			clientVersion,
 			profileCount,
 			now,
-			now,
+			committedAt,
+			context.userId,
+			game,
+			input.baseBackupId,
 		);
+		if (!inserted.meta.changes) {
+			await this.storage.delete(objectKey).catch(() => undefined);
+			throw new AppError(
+				409,
+				"backup_conflict",
+				"Latest backup changed; reload.",
+			);
+		}
 		await this.pruneReadyBackups(context.userId, game);
 		const row = await this.db.get<BackupRow>(
 			"SELECT * FROM backups WHERE id=?",

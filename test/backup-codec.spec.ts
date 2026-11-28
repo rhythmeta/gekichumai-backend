@@ -18,6 +18,9 @@ import {
 	SETTING_BYTES,
 	SGWCMAID_BINDING,
 	BackupCodecError,
+	MAX_DECODED_BACKUP_PROFILES,
+	MAX_DECODED_BACKUP_STRING_BYTES,
+	MAX_DECODED_BACKUP_BINARY_BYTES,
 	type BackupSnapshotJson,
 } from "../src/lib/backup-codec.js";
 import { projectSnapshot } from "../src/lib/backup-projection.js";
@@ -44,6 +47,35 @@ const lengthDelimited = (field: number, payload: number[]): number[] => [
 	...varint(payload.length),
 	...payload,
 ];
+
+const lengthDelimitedBytes = (field: number, payload: Uint8Array) => {
+	const prefix = Uint8Array.from([
+		...varint(field * 8 + 2),
+		...varint(payload.length),
+	]);
+	const encoded = new Uint8Array(prefix.length + payload.length);
+	encoded.set(prefix);
+	encoded.set(payload, prefix.length);
+	return encoded;
+};
+
+const snapshotHeader = () =>
+	encodeSnapshot({
+		...emptySnapshot(),
+		magic: "RHYTHMETA_BACKUP",
+		formatVersion: 1,
+		game: "maimaid",
+	});
+
+const append = (...parts: Uint8Array[]) => {
+	const bytes = new Uint8Array(parts.reduce((length, part) => length + part.length, 0));
+	let offset = 0;
+	for (const part of parts) {
+		bytes.set(part, offset);
+		offset += part.length;
+	}
+	return bytes;
+};
 
 describe("backup protobuf codec", () => {
 	it("decodes the maimaid fixture and round-trips it losslessly", async () => {
@@ -283,5 +315,55 @@ describe("backup protobuf codec", () => {
 		await expect(gunzipBytes(new Uint8Array([0, 1, 2, 3]))).rejects.toThrow(
 			BackupCodecError,
 		);
+	});
+
+	it("rejects excessive repeated objects before building the snapshot graph", () => {
+		const header = snapshotHeader();
+		const profileCount = MAX_DECODED_BACKUP_PROFILES + 1;
+		const profiles = new Uint8Array(profileCount * 2);
+		for (let index = 0; index < profileCount; index += 1) {
+			profiles[index * 2] = 0x32; // Snapshot.profiles, length-delimited.
+			profiles[index * 2 + 1] = 0; // Empty Profile.
+		}
+
+		expect(() => decodeSnapshot(append(header, profiles))).toThrow(
+			"too many repeated protobuf values",
+		);
+	});
+
+	it("caps the total number of repeated scalar entries", () => {
+		const header = snapshotHeader();
+		const itemCount = 50_001;
+		const favorites = new Uint8Array(itemCount * 2);
+		for (let index = 0; index < itemCount; index += 1) {
+			favorites[index * 2] = 0x5a; // Snapshot.favoriteSongIds.
+			favorites[index * 2 + 1] = 0; // Empty string.
+		}
+
+		expect(() => decodeSnapshot(append(header, favorites))).toThrow(
+			"too many repeated protobuf values",
+		);
+	});
+
+	it("enforces cumulative string and binary budgets before decoding or copying", () => {
+		const header = snapshotHeader();
+		const makeProfile = (field: number, first: number, second: number) => {
+			const firstBytes = new Uint8Array(first);
+			const secondBytes = new Uint8Array(second);
+			const profile = append(
+				lengthDelimitedBytes(field, firstBytes),
+				lengthDelimitedBytes(field, secondBytes),
+			);
+			return append(header, lengthDelimitedBytes(6, profile));
+		};
+		const half = Math.floor(MAX_DECODED_BACKUP_STRING_BYTES / 2);
+		expect(() => decodeSnapshot(makeProfile(2, half, half + 1))).toThrow(
+			"too much string data",
+		);
+
+		const halfBinary = Math.floor(MAX_DECODED_BACKUP_BINARY_BYTES / 2);
+		expect(
+			() => decodeSnapshot(makeProfile(4, halfBinary, halfBinary + 1)),
+		).toThrow("too much binary data");
 	});
 });

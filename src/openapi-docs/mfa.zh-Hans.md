@@ -10,4 +10,4 @@ Rhythmeta 账号的多因素认证：TOTP 应用、WebAuthn 通行密钥与一�
 
 **登录挑战。** 当 `/auth/v1/login` 返回 `mfaRequired` 后，使用 `challenges:verifyTotp`、`challenges:verifyPasskey` 或 `challenges:verifyBackupCode` 之一完成登录。`challengeToken` 短期有效且一次性使用。
 
-所有操作要求账号邮箱已验证；变更 MFA 因子会提升 `authVersion`，使既有 access token 失效。
+所有操作要求账号邮箱已验证。启用或停用 TOTP、添加或删除通行密钥、重建恢复码都会提升 `authVersion`，使既有账号和 OAuth access token 失效；重命名通行密钥只更新显示名称，不会使 token 失效。

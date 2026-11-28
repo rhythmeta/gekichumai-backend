@@ -64,8 +64,31 @@ export const normalizeAlias = (value: string) =>
       /[\p{P}\p{S}，。！？、；：·・•（）【】《》〈〉「」『』“”‘’—～＿－…￥]+/gu,
       "",
     );
-const today = () =>
-  new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
+const BEIJING_OFFSET_MINUTES = 8 * 60;
+export const beijingLocalDate = (date = new Date()) =>
+  new Date(date.getTime() + BEIJING_OFFSET_MINUTES * 60_000)
+    .toISOString()
+    .slice(0, 10);
+
+type AliasCursor = { updatedAt: string; id: string };
+const encodeAliasCursor = (cursor: AliasCursor) =>
+  encodeURIComponent(JSON.stringify(cursor));
+const decodeAliasCursor = (value: string): AliasCursor => {
+  try {
+    const decoded = JSON.parse(decodeURIComponent(value)) as Partial<AliasCursor>;
+    if (
+      typeof decoded.updatedAt !== "string" ||
+      !Number.isFinite(Date.parse(decoded.updatedAt)) ||
+      typeof decoded.id !== "string" ||
+      decoded.id.length === 0 ||
+      decoded.id.length > 128
+    )
+      throw new Error("Invalid cursor");
+    return { updatedAt: decoded.updatedAt, id: decoded.id };
+  } catch {
+    throw new AppError(400, "invalid_cursor", "Alias sync cursor is invalid.");
+  }
+};
 const detailSelect = `SELECT c.*,c.id AS candidateId,u.username||'#'||u.usernameDiscriminator AS submitterHandle,
  (SELECT COUNT(*) FROM community_alias_votes WHERE candidateId=c.id AND vote=1) AS supportCount,
  (SELECT COUNT(*) FROM community_alias_votes WHERE candidateId=c.id AND vote=-1) AS opposeCount
@@ -112,8 +135,6 @@ export class CommunityAliasService {
     isAdmin: boolean;
     songIdentifier: string;
     aliasText: string;
-    deviceLocalDate?: string;
-    tzOffsetMinutes?: number;
   }) {
     const text = input.aliasText.trim(),
       norm = normalizeAlias(text);
@@ -157,7 +178,8 @@ export class CommunityAliasService {
         candidate: null,
       };
     const id = crypto.randomUUID(),
-      now = nowISO();
+      now = nowISO(),
+      localDate = beijingLocalDate();
     const result = await this.db.run(
       `INSERT INTO community_alias_candidates(id,game,songIdentifier,aliasText,aliasNorm,submitterId,status,voteOpenAt,voteCloseAt,submittedLocalDate,createdAt,updatedAt)
    SELECT ?,?,?,?,?,?,'voting',?,?,?,?,? WHERE (SELECT COUNT(*) FROM community_alias_candidates WHERE game=? AND submitterId=? AND submittedLocalDate=?)<5`,
@@ -169,12 +191,12 @@ export class CommunityAliasService {
       input.userId,
       now,
       new Date(Date.now() + 72 * 3600_000).toISOString(),
-      today(),
+      localDate,
       now,
       now,
       this.game,
       input.userId,
-      today(),
+      localDate,
     );
     if (!result.meta.changes)
       return {
@@ -232,12 +254,12 @@ export class CommunityAliasService {
       Math.min(200, limit),
     );
   }
-  async fetchMyDailyCount(userId: string, _date?: string) {
+  async fetchMyDailyCount(userId: string) {
     return (await this.db.get<{ count: number }>(
       "SELECT COUNT(*) AS count FROM community_alias_candidates WHERE game=? AND submitterId=? AND submittedLocalDate=?",
       this.game,
       userId,
-      today(),
+      beijingLocalDate(),
     ))!.count;
   }
   async vote(userId: string, id: string, vote: number) {
@@ -294,13 +316,47 @@ export class CommunityAliasService {
     };
   }
   async approvedSync(
-    _since: Date | null,
-    _limit: number,
-  ): Promise<ApprovedCommunityAlias[]> {
-    return this.db.all<ApprovedCommunityAlias>(
-      `SELECT id AS candidateId,songIdentifier,aliasText,status,updatedAt,createdAt AS approvedAt FROM aliases WHERE game=? AND source='community' ORDER BY updatedAt,id`,
-      this.game,
+    since: Date | null,
+    limit: number,
+    cursorValue?: string,
+  ): Promise<{
+    rows: ApprovedCommunityAlias[];
+    complete: boolean;
+    nextCursor: string | null;
+  }> {
+    if (since && cursorValue)
+      throw new AppError(
+        400,
+        "invalid_cursor",
+        "Use either since or cursor, not both.",
+      );
+    const cursor = cursorValue ? decodeAliasCursor(cursorValue) : null;
+    const pageSize = Math.max(1, Math.min(200, Math.trunc(limit)));
+    let filter = "WHERE game=? AND source='community'";
+    const values: (string | number)[] = [this.game];
+    if (cursor) {
+      filter += " AND (updatedAt>? OR (updatedAt=? AND id>?))";
+      values.push(cursor.updatedAt, cursor.updatedAt, cursor.id);
+    } else if (since) {
+      filter += " AND updatedAt>?";
+      values.push(since.toISOString());
+    }
+    values.push(pageSize + 1);
+    const selected = await this.db.all<ApprovedCommunityAlias>(
+      `SELECT id AS candidateId,songIdentifier,aliasText,status,updatedAt,createdAt AS approvedAt FROM aliases ${filter} ORDER BY updatedAt,id LIMIT ?`,
+      ...values,
     );
+    const complete = selected.length <= pageSize;
+    const rows = complete ? selected : selected.slice(0, pageSize);
+    const last = rows.at(-1);
+    return {
+      rows,
+      complete,
+      nextCursor:
+        !complete && last
+          ? encodeAliasCursor({ updatedAt: last.updatedAt, id: last.candidateId })
+          : null,
+    };
   }
   async rollCycle() {
     const ids = await this.db.all<{ id: string }>(
@@ -343,7 +399,7 @@ export class CommunityAliasService {
       nowISO(),
       nowISO(),
       new Date(Date.now() + 86400_000).toISOString(),
-      today(),
+      beijingLocalDate(),
       this.game,
     ))!;
   }
@@ -401,7 +457,7 @@ export class CommunityAliasService {
         now,
         new Date(Date.now() + 72 * 3600_000).toISOString(),
         input.status === "approved" ? now : null,
-        today(),
+        beijingLocalDate(),
         now,
         now,
       ),

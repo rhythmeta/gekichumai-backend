@@ -17,4 +17,4 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm test
       - run: pnpm build
-      - run: git diff --exit-code -- openapi.generated.json
+      - run: git diff --exit-code -- openapi.generated.json openapi.generated.zh-Hans.json

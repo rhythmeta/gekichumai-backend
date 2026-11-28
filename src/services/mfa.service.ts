@@ -136,16 +136,38 @@ export class MfaService {
       }) === null
     )
       throw new AppError(400, "invalid_totp_code", "TOTP code is invalid.");
-    await this.db.run(
-      "UPDATE user_totp_credentials SET enabledAt=?,updatedAt=? WHERE userId=?",
-      nowISO(),
-      nowISO(),
-      user.id,
-    );
+    if (!credential.enabledAt) {
+      const now = nowISO();
+      const results = await this.db.batch([
+        this.db.statement(
+          "UPDATE user_totp_credentials SET enabledAt=?,updatedAt=? WHERE userId=? AND enabledAt IS NULL",
+          now,
+          now,
+          user.id,
+        ),
+        this.db.statement(
+          "UPDATE users SET authVersion=authVersion+1 WHERE id=? AND changes()=1",
+          user.id,
+        ),
+      ]);
+      if (results[0]!.meta.changes !== 1)
+        throw new AppError(
+          409,
+          "totp_setup_changed",
+          "TOTP setup changed. Start setup again.",
+        );
+    }
     return { enabled: true };
   }
   async disableTotp(userId: string) {
     await this.db.batch([
+      this.db.statement(
+        `UPDATE users SET authVersion=authVersion+1 WHERE id=? AND EXISTS(
+          SELECT 1 FROM user_totp_credentials WHERE userId=? AND enabledAt IS NOT NULL
+        )`,
+        userId,
+        userId,
+      ),
       this.db.statement(
         "DELETE FROM user_totp_credentials WHERE userId=?",
         userId,
@@ -182,21 +204,34 @@ export class MfaService {
     const statements = await Promise.all(
       codes.map(async (code) =>
         this.db.statement(
-          "INSERT INTO user_mfa_backup_codes(id,userId,codeHash,createdAt) VALUES(?,?,?,?)",
+          `INSERT INTO user_mfa_backup_codes(id,userId,codeHash,createdAt)
+          SELECT ?,?,?,? WHERE EXISTS(
+            SELECT 1 FROM user_totp_credentials WHERE userId=? AND enabledAt IS NOT NULL
+          )`,
           crypto.randomUUID(),
           userId,
           await sha256Hex(code.replaceAll("-", "")),
           now,
+          userId,
         ),
       ),
     );
-    await this.db.batch([
+    const results = await this.db.batch([
       this.db.statement(
-        "DELETE FROM user_mfa_backup_codes WHERE userId=?",
+        `DELETE FROM user_mfa_backup_codes WHERE userId=? AND EXISTS(
+          SELECT 1 FROM user_totp_credentials WHERE userId=? AND enabledAt IS NOT NULL
+        )`,
+        userId,
         userId,
       ),
       ...statements,
+      this.db.statement(
+        "UPDATE users SET authVersion=authVersion+1 WHERE id=? AND changes()=1",
+        userId,
+      ),
     ]);
+    if (results[statements.length]!.meta.changes !== 1)
+      throw new AppError(400, "totp_not_enabled", "TOTP is not enabled.");
     return { codes, activeCount: codes.length, generatedAt: now };
   }
   async verifyTotpLogin(token: string, code: string) {
@@ -332,18 +367,24 @@ export class MfaService {
     const credential = result.registrationInfo.credential,
       now = nowISO();
     await this.auth.consumeChallengeId(row.id);
-    await this.db.run(
-      "INSERT INTO user_passkey_credentials(id,userId,credentialId,publicKey,counter,transports,rpId,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?)",
-      crypto.randomUUID(),
-      userId,
-      credential.id,
-      credential.publicKey,
-      credential.counter,
-      JSON.stringify(credential.transports ?? []),
-      payload.rpId,
-      now,
-      now,
-    );
+    await this.db.batch([
+      this.db.statement(
+        "INSERT INTO user_passkey_credentials(id,userId,credentialId,publicKey,counter,transports,rpId,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?)",
+        crypto.randomUUID(),
+        userId,
+        credential.id,
+        credential.publicKey,
+        credential.counter,
+        JSON.stringify(credential.transports ?? []),
+        payload.rpId,
+        now,
+        now,
+      ),
+      this.db.statement(
+        "UPDATE users SET authVersion=authVersion+1 WHERE id=? AND changes()=1",
+        userId,
+      ),
+    ]);
     return {
       success: true,
       passkey: this.summary(
@@ -367,15 +408,19 @@ export class MfaService {
     return { updated: true, passkey: this.summary(row) };
   }
   async removePasskey(userId: string, credentialId: string) {
+    const results = await this.db.batch([
+      this.db.statement(
+        "DELETE FROM user_passkey_credentials WHERE userId=? AND credentialId=?",
+        userId,
+        credentialId,
+      ),
+      this.db.statement(
+        "UPDATE users SET authVersion=authVersion+1 WHERE id=? AND changes()=1",
+        userId,
+      ),
+    ]);
     return {
-      deleted:
-        (
-          await this.db.run(
-            "DELETE FROM user_passkey_credentials WHERE userId=? AND credentialId=?",
-            userId,
-            credentialId,
-          )
-        ).meta.changes > 0,
+      deleted: results[0]!.meta.changes > 0,
     };
   }
   async startPasskeyLogin(

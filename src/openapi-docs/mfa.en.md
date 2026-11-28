@@ -10,4 +10,4 @@ Multi-factor authentication for Rhythmeta accounts: TOTP apps, WebAuthn passkeys
 
 **Login challenges.** After `/auth/v1/login` responds with `mfaRequired`, finish with one of `challenges:verifyTotp`, `challenges:verifyPasskey` or `challenges:verifyBackupCode`. A `challengeToken` is short-lived and single-use.
 
-All operations require the account to have a verified email address, and changing MFA factors bumps `authVersion`, which invalidates existing access tokens.
+All operations require the account to have a verified email address. Enabling or disabling TOTP, adding or removing a passkey, and regenerating recovery codes bump `authVersion`, invalidating existing account and OAuth access tokens. Renaming a passkey only changes its display name and does not invalidate tokens.
