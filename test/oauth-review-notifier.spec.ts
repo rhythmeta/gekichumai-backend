@@ -456,8 +456,10 @@ describe("OAuth review notifications", () => {
 			bindings,
 		);
 		expect(response.status).toBe(201);
-		await new Promise((resolve) => setTimeout(resolve, 10));
-		expect(fetchMock).toHaveBeenCalledTimes(2);
+		await vi.waitFor(
+			() => expect(fetchMock).toHaveBeenCalledTimes(2),
+			{ interval: 25, timeout: 5_000 },
+		);
 	});
 
 	it("leaves AuthService verification and reset emails unchanged", async () => {
