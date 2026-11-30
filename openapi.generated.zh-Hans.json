@@ -8452,6 +8452,12 @@
                   "type": "object",
                   "properties": {
                     "redirectUrl": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "code": {
                       "type": "string"
                     }
                   },
