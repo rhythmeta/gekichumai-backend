@@ -10,6 +10,15 @@
  * the scheme was percent-encoded once.
  */
 
+/**
+ * RFC 8252 / Google 风格的 OOB（Out-of-Band）回调占位符：授权完成后页面直接显示
+ * 授权码，由用户手动带回客户端。它不是一个可跳转的 URL，所以单独放行。
+ */
+export const OOB_REDIRECT_URI = "urn:ietf:wg:oauth:2.0:oob";
+
+export const isOobRedirectUri = (value: string): boolean =>
+	value.trim().toLowerCase() === OOB_REDIRECT_URI;
+
 const ABSOLUTE_URI_PATTERN =
 	/^([A-Za-z][A-Za-z0-9+.-]*):\/\/([^/?#]+)(?:[/?][^#]*)?$/u;
 
@@ -52,6 +61,7 @@ export const isUnsafeRedirectScheme = (value: string): boolean => {
 };
 
 export const isSafeRedirectUri = (value: string): boolean => {
+	if (isOobRedirectUri(value)) return true;
 	if (/\s/u.test(value) || value.includes("#")) return false;
 	if (isUnsafeRedirectScheme(value)) return false;
 	const match = ABSOLUTE_URI_PATTERN.exec(value);

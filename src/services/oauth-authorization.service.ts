@@ -42,7 +42,10 @@ import {
 	type BackupProfileProjection,
 	type BackupSnapshotProjection,
 } from "../lib/backup-projection.js";
-import { isSafeRedirectUri } from "../lib/oauth-redirect-uri.js";
+import {
+	isOobRedirectUri,
+	isSafeRedirectUri,
+} from "../lib/oauth-redirect-uri.js";
 import {
 	buildHandle,
 	OAuthAppService,
@@ -479,15 +482,19 @@ export class OAuthAuthorizationService {
 	async consent(
 		userId: string,
 		input: OAuthConsentInput,
-	): Promise<{ redirectUrl: string }> {
+	): Promise<{ redirectUrl: string | null; code?: string }> {
 		const { app, scopes } = await this.validateConsent(input);
+		// OOB：不跳转，把授权码直接交给调用方（dashboard 展示给用户手动复制）
+		const oob = isOobRedirectUri(input.redirectUri);
 		if (input.decision === "deny")
-			return {
-				redirectUrl: buildRedirectUrl(input.redirectUri, {
-					error: "access_denied",
-					state: input.state,
-				}),
-			};
+			return oob
+				? { redirectUrl: null }
+				: {
+						redirectUrl: buildRedirectUrl(input.redirectUri, {
+							error: "access_denied",
+							state: input.state,
+						}),
+					};
 		const restrictions = normalizeProfileRestrictionsInput(
 			input.profileRestrictions,
 		);
@@ -530,6 +537,7 @@ export class OAuthAuthorizationService {
 			new Date(Date.now() + ttl * 1000).toISOString(),
 			now,
 		);
+		if (oob) return { redirectUrl: null, code };
 		return {
 			redirectUrl: buildRedirectUrl(input.redirectUri, {
 				code,
