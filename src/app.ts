@@ -114,11 +114,13 @@ export const createApp = () => {
     maxSize: 32 * 1024 * 1024,
     onError: bodyLimitError,
   });
-  app.use("*", (c, next) =>
-    c.req.path.startsWith("/oauth/v1/backup/")
-      ? backupBodyLimit(c, next)
-      : defaultBodyLimit(c, next),
-  );
+  // The app registry inlines the icon as `iconDataUrl`, which the contract
+  // allows up to 262144 base64 characters — far beyond the 64 KiB default.
+  const oauthAppBodyLimit = bodyLimit({
+    maxSize: 320 * 1024,
+    onError: bodyLimitError,
+  });
+  // Services come first: the CORS allowlist is read through `c.var.resolve`.
   app.use("*", async (c, next) => {
     c.header("Cache-Control", "no-store");
     c.header("Referrer-Policy", "no-referrer");
@@ -128,6 +130,9 @@ export const createApp = () => {
     c.set("resolve", services(c.env, game));
     await next();
   });
+  // CORS wraps the body limits: a 413 produced before this middleware would
+  // reach the browser without `Access-Control-Allow-Origin` and surface as a
+  // network error instead of "request too large".
   app.use(
     "*",
     cors({
@@ -168,6 +173,17 @@ export const createApp = () => {
       exposeHeaders: ["WWW-Authenticate"],
     }),
   );
+  app.use("*", (c, next) => {
+    const path = c.req.path;
+    if (path.startsWith("/oauth/v1/backup/"))
+      return backupBodyLimit(c, next);
+    if (
+      path === "/auth/v1/oauth/apps" ||
+      path.startsWith("/auth/v1/oauth/apps/")
+    )
+      return oauthAppBodyLimit(c, next);
+    return defaultBodyLimit(c, next);
+  });
   app.route("/health", healthRoute);
   app.route("/auth/v1", authV1Route);
   app.route("/auth/v1", accountAdminRoute);

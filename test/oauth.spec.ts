@@ -2324,12 +2324,33 @@ describe("OAuth request limits", () => {
 		expect(oversized.status).toBe(413);
 		expect((await errorBody(oversized)).code).toBe("backup_too_large");
 
-		const limited = await api("POST", "/auth/v1/oauth/apps", {
-			token: user.token,
-			json: { ...APP_INPUT, description: "x".repeat(96 * 1024) },
-		});
+		const limited = await api(
+			"PATCH",
+			`/auth/v1/oauth/authorizations/${crypto.randomUUID()}`,
+			{
+				token: user.token,
+				headers: { Origin: "https://dash.rhythmeta.org" },
+				json: { profileRestrictions: {}, padding: "x".repeat(96 * 1024) },
+			},
+		);
 		expect(limited.status).toBe(413);
 		expect((await errorBody(limited)).code).toBe("payload_too_large");
+		// A 413 must stay readable cross-origin; without CORS headers the
+		// dashboard can only report a network failure.
+		expect(limited.headers.get("access-control-allow-origin")).toBe(
+			"https://dash.rhythmeta.org",
+		);
+
+		// Icons are inlined into the JSON body, so the app registry accepts a
+		// contract-sized icon instead of the 64 KiB default.
+		const icon = `data:image/png;base64,${"A".repeat(262144 - 22)}`;
+		const withIcon = await api("POST", "/auth/v1/oauth/apps", {
+			token: developer.token,
+			json: { ...APP_INPUT, iconDataUrl: icon },
+		});
+		expect(withIcon.status).toBe(201);
+		const { app: iconApp } = await json<{ app: OAuthApp }>(withIcon);
+		expect(iconApp.iconDataUrl).toBe(icon);
 	});
 });
 
